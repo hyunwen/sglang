@@ -28,6 +28,64 @@ if TYPE_CHECKING:
 
 # MXFP4 group/block size (E8M0 scale per 32 fp4 weights).
 _GROUP_SIZE = 32
+# FlashInfer CUTLASS MXFP4 kernels and block_scale_interleave require 128-element alignment.
+_ALIGNMENT = 128
+# Neutral E8M0 exponent byte representing scale 1.0 (2^(127 - 127)).
+_UE8M0_ONE = 127
+
+
+def _pad_intermediate_size_to_128(layer: Module, moe_runner_config=None) -> bool:
+    """Zero-pad unaligned TP-sharded MXFP4 intermediate dims (e.g. 288 -> 384) post-load.
+
+    Uses zero weights and unit (1.0) E8M0 scales on [up; gate] and down projections so
+    SwiGLU(0) * 0 == 0 and padded channels contribute zero bit-identically.
+    """
+    intermediate_size = layer.w13_weight.shape[1] // 2
+    padded_size = (intermediate_size + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
+    if padded_size == intermediate_size:
+        return False
+
+    E = layer.w13_weight.shape[0]
+    for name, fill_byte in (("w13_weight", 0), ("w13_weight_scale_inv", _UE8M0_ONE)):
+        param = getattr(layer, name)
+        raw = param.data.view(torch.uint8)
+        padded_u8 = torch.full(
+            (E, 2 * padded_size, raw.shape[2]),
+            fill_byte,
+            dtype=torch.uint8,
+            device=raw.device,
+        )
+        padded_u8[:, :intermediate_size] = raw[:, :intermediate_size]
+        padded_u8[:, padded_size : padded_size + intermediate_size] = raw[
+            :, intermediate_size:
+        ]
+        setattr(layer, name, Parameter(padded_u8.view(param.dtype), requires_grad=False))
+
+    for name, divisor, fill_byte in (
+        ("w2_weight", 2, 0),
+        ("w2_weight_scale_inv", _GROUP_SIZE, _UE8M0_ONE),
+    ):
+        param = getattr(layer, name)
+        raw = param.data.view(torch.uint8)
+        padded_u8 = torch.full(
+            (E, raw.shape[1], padded_size // divisor),
+            fill_byte,
+            dtype=torch.uint8,
+            device=raw.device,
+        )
+        padded_u8[:, :, : raw.shape[2]] = raw
+        setattr(layer, name, Parameter(padded_u8.view(param.dtype), requires_grad=False))
+
+    layer.intermediate_size_per_partition = padded_size
+    if moe_runner_config is not None:
+        moe_runner_config.intermediate_size_per_partition = padded_size
+
+    log_info_on_rank0(
+        logger,
+        f"Padded DSv4 MXFP4 intermediate_size_per_partition from {intermediate_size} "
+        f"to {padded_size} for {_ALIGNMENT}-element FlashInfer CUTLASS alignment.",
+    )
+    return True
 
 
 class Mxfp4FlashinferCutlassMoEMethod:
@@ -64,13 +122,19 @@ class Mxfp4FlashinferCutlassMoEMethod:
         params_dtype,
         **extra_weight_attrs,
     ):
-        # Both CUTLASS paths require dimensions aligned to 128.
-        if hidden_size % 128 != 0 or intermediate_size_per_partition % 128 != 0:
+        # CUTLASS requires hidden_size aligned to 128; non-128 intermediate sizes
+        # (e.g. DeepSeek-V4.1 under TP8: 2304/8 = 288) are padded post-load in
+        # process_weights_after_loading once they divide the 32-col MXFP4 group.
+        if hidden_size % _ALIGNMENT != 0:
             raise ValueError(
-                "Mxfp4FlashinferCutlassMoEMethod requires hidden_size and "
-                "intermediate_size_per_partition to be multiples of 128 "
-                f"(got hidden={hidden_size}, "
-                f"intermediate={intermediate_size_per_partition})."
+                "Mxfp4FlashinferCutlassMoEMethod requires hidden_size to be a "
+                f"multiple of {_ALIGNMENT} (got hidden={hidden_size})."
+            )
+        if intermediate_size_per_partition % _GROUP_SIZE != 0:
+            raise ValueError(
+                "Mxfp4FlashinferCutlassMoEMethod requires "
+                "intermediate_size_per_partition to be a multiple of "
+                f"{_GROUP_SIZE} (got intermediate={intermediate_size_per_partition})."
             )
         # Keep checkpoint scales in native E8M0 instead of staging them as FP32.
         self._fp8.create_weights(
@@ -158,6 +222,10 @@ class Mxfp4FlashinferCutlassMoEMethod:
                     f"{name} must remain native E8M0 for FlashInfer MXFP4, "
                     f"got {scale.dtype}."
                 )
+
+        did_pad = _pad_intermediate_size_to_128(
+            layer, getattr(self, "moe_runner_config", None)
+        )
         w13_scale_u8 = layer.w13_weight_scale_inv.data.view(torch.uint8)
         w2_scale_u8 = layer.w2_weight_scale_inv.data.view(torch.uint8)
 
@@ -231,8 +299,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
                 else "flashinfer_cutlass_sm90"
             )
         )
-        # SM90 creates full-size interleaved copies; release old layouts per layer.
-        if not self._use_mxfp8_act_scaling:
+        # Release unpadded / old-layout buffers after SM90 interleave or 128-pad.
+        if did_pad or not self._use_mxfp8_act_scaling:
             torch.cuda.empty_cache()
 
     def apply(

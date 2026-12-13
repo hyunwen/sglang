@@ -14,7 +14,7 @@
 
 | 分支名 | Base / 关系 | 定位 | 含文件与改动规模 |
 |---|---|---|---|
-| **`perf/rtx6000d-v41-lossless`** | 基于正式 `v1.0.0` (`168f85b3a1`) | **Stage 1（100% 严格无损）+ 部署包** | 核心 `8 文件 +240/-12` + `scripts/rtx6000d_v41/` 独立部署包 |
+| **`perf/rtx6000d-v41-lossless`** | 基于正式 `v1.0.0` (`168f85b3a1`) | **Stage 1（100% 严格无损）+ 部署包** | 核心 `9 文件 +316/-20` + `scripts/rtx6000d_v41/` 独立部署包 |
 | **`perf/rtx6000d-v41-s1a`** | 叠于 `perf/rtx6000d-v41-lossless` 之上 | **Stage 2A（低损高跨 UPI ROI）** | 追加 `2 文件 +94/-4`（Decode 图内 Packed FP8 `dp_gather`） |
 
 对应离线 patch 也保留于工作区 `patches/rtx6000d_v41/` 目录（若需手工 `git apply` 到已有目录）。
@@ -31,7 +31,7 @@
 3. **关闭未验证 P2P 的 Custom AllReduce + 开启 Prefill `gatherv` + THP**：在双路 UPI 默认配 `--disable-custom-all-reduce` 与 `NCCL_P2P_LEVEL=PHB`（建议上机后用 `nvidia-smi topo -m` 实测 `PHB` vs `SYS`）；设 `SGLANG_DP_USE_GATHERV=1`、`SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1` 与 `/sys/kernel/mm/transparent_hugepage/shmem_enabled=advise`。
 4. **修复多协议前缀粘性路由**：原生 `sglang_router` 缺少 Claude Code `/v1/messages` 与 `/v1/responses` 粘性识别（命中 `4.7%` vs `99.5%`）。配套 [`dp_sticky_proxy.py`](dp_sticky_proxy.py) 封装 Apache-2.0 的 [`tf500_dp_router.py`](tf500_dp_router.py)，在代理层计算累计前缀摘要并注入 SGLang 1.0 四条路由均支持的 `X-Data-Parallel-Rank` 请求头。
 
-### 2. Stage 1（4 处严格无损核心 Patch，共 `+240/-12` 行）
+### 2. Stage 1（5 处严格无损核心 Patch，共 `+316/-20` 行）
 
 | 优化编号 | 修改文件 | 改动原因与机制 | 无损性与一键回滚 Env |
 |---|---|---|---|
@@ -39,6 +39,7 @@
 | **1B (`W4-1` + `Protect 2048`)** | `python/sglang/srt/managers/scheduler.py`<br>`python/sglang/srt/managers/scheduler_components/dp_attn.py` | 上游开启 `--prefill-decode-interval 20` 时 `nothing_decodes and not self.require_mlp_sync` 令 DP 模式即使全卡空闲也在每个 Prefill chunk 间空等 20 步。我们在 `MLPSyncBatchInfo` 复用现有 all-gather 新增第 13 列 `has_running_decode` 与可变状态 `DPDecodeState`（同时兼容开启/关闭 DSpark）：全 8 卡无活跃 Decode 时锁步归零 interval，配合 `--chunked-prefill-size 32768` 拉满冷 Prefill；只要任意卡存在活跃 Decode（本地或远端）立刻恢复 interval=20 保护并将 chunk 动态限缩至 `2048` 保护 TPOT。 | **100% 纯调度无损**<br>回滚：`SGLANG_DP_IDLE_INTERVAL_RESET=0`<br>`SGLANG_DP_DECODE_PROTECT_CHUNK=0` |
 | **1C (CUTLASS Prefill + Autotune)** | `python/sglang/srt/layers/quantization/fp8_utils.py`<br>`python/sglang/srt/models/deepseek_v4.py` | 上游 `_b12x_or_cutlass_mxfp8_linear` 把所有 `K % 128 == 0` 全部塞给小批 kernel `b12x`（实测 `M=49152` 时 `1,156 ms` vs CUTLASS `815 ms`/40 层），且 `autotune_prefill_kernels()` 跳过 `is_flashinfer_cutlass()`。修改按 `rows < 768 -> pinned b12x`、`rows >= 768 -> autotuned cutlass` 分流，并修复开启 `autotune_prefill_kernels()` 后 `fp8.py` 传入 `pin_tactic` 导致与硬编码 `pin_tactic=True` 冲突的 `TypeError`。 | **100% 同权重等价计算**<br>调参：`SGLANG_SM120_MXFP8_CUTLASS_MIN_M=768` |
 | **1D (`mhc_post_exact`)** | `python/sglang/srt/models/deepseek_v4_mhc.py` | `T > 384` 时 `deepseek_v4_mhc.post` 退回 PyTorch `post_torch_impl`，构造 `[T, 4, 4, 5120]` 广播中间张量造成 `60.1 ms` + **`22.5 GiB` 瞬时峰值显存**，与 `32K` chunk + `0.85` 显存利用率组合极易 OOM。移植开源 `xtier` 基于 FP32 `rn` PTX 指令树的 Triton `_mhc_post_exact_kernel`，消除临时广播显存尖刺。 | **FP32 精确逐位对齐无损**<br>回滚：`SGLANG_OPT_MHC_POST_TRITON=0` |
+| **1E (`MXFP4 pad(128)`)** | `python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py` | `DP8 + EP1` 下路由专家维 `2304 / 8 = 288` 无法被 `128` 整除，上游 `Mxfp4FlashinferCutlassMoEMethod.create_weights` 直接抛 `ValueError`，迫使用户改用 `--moe-runner-backend humming`（其 `humming_utils.py` 默认走未量化 BF16 激活 `W4A16` 且 `pad_n_to_multiple=256`，每卡额外吞掉约 `4.98 GiB` 显存并拖慢 Decode 带宽）。现仅放行 `intermediate % 32 == 0` 并在 `process_weights_after_loading` 中对 `w13`（`[up; gate]` 分半对齐）与 `w2` 做 `round_up(288, 128) = 384` 零权重填充 + `1.0`（`0x7f`）E8M0 scale 填充（再交由 `block_scale_interleave`），解锁 SM120 原生 `flashinfer_mxfp4`（`MXFP8 × MXFP4`）。 | **100% 数学无损（`silu(0)*0=0`）**<br>A/B 切换：`MOE_RUNNER_BACKEND=humming` |
 
 ### 3. Stage 2A（低损高跨 UPI 收益，`dp_attention.py` `+94/-4` 行）
 - **改动文件**：`python/sglang/srt/layers/dp_attention.py`、`python/sglang/srt/environ.py`

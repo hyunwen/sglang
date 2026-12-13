@@ -32,6 +32,7 @@ PROXY_HOST="${PROXY_HOST:-0.0.0.0}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 SERVED_MODEL="${SERVED_MODEL:-deepseek-v41-flash}"
 MEM_FRACTION="${MEM_FRACTION:-0.85}"
+MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-flashinfer_mxfp4}"
 CHUNK_SIZE="${CHUNK_SIZE:-32768}"
 PROTECT_CHUNK="${PROTECT_CHUNK:-2048}"
 PREFILL_DECODE_INTERVAL="${PREFILL_DECODE_INTERVAL:-20}"
@@ -161,6 +162,7 @@ python3 -m sglang.launch_server \
   --enable-dp-lm-head \
   --enable-dp-attention-local-control-broadcast \
   --fp8-gemm-backend flashinfer_cutlass \
+  --moe-runner-backend "${MOE_RUNNER_BACKEND}" \
   --mem-fraction-static "${MEM_FRACTION}" \
   --chunked-prefill-size "${CHUNK_SIZE}" \
   --prefill-decode-interval "${PREFILL_DECODE_INTERVAL}" \
