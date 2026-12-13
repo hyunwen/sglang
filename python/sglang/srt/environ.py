@@ -1128,6 +1128,10 @@ class Envs:
     # input anyway, but router/shared-expert reads see rounded values, so this
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
+    # Apply packed FP8 dp_gather on MAX_LEN / decode CUDA graph steps
+    # independently of SGLANG_ENABLE_DP_GATHER_FP8 (avoids prefill gatherv
+    # multi-rank OOB crash; halves cross-socket UPI decode traffic when =1).
+    SGLANG_ENABLE_DP_GATHER_FP8_DECODE = EnvBool(False)
     # Collapse equal-size contiguous reduce_scatterv calls directly to native
     # ncclReduceScatter instead of per-rank ncclReduce loops.
     SGLANG_DP_FAST_COLLECTIVE = EnvBool(True)

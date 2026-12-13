@@ -718,6 +718,22 @@ def _dp_gather_via_all_gather(
     use_world = world_dp_gather_enabled()
 
     if get_parallel().attn_tp_size == 1:
+        if (
+            not use_world
+            and _use_dp_gather_fp8_max_len()
+            and global_tokens.dtype == torch.bfloat16
+            and local_tokens.dtype == torch.bfloat16
+            and global_tokens.dim() == 2
+            and local_tokens.dim() == 2
+            and global_tokens.is_contiguous()
+            and local_tokens.shape[0] > 0
+            and global_tokens.shape[1] == local_tokens.shape[1]
+            and global_tokens.shape[1] % _DP_GATHER_FP8_GROUP == 0
+            and global_tokens.shape[0]
+            == local_tokens.shape[0] * get_parallel().tp_group.world_size
+        ):
+            _dp_gather_via_all_gather_fp8(global_tokens, local_tokens)
+            return
         if use_world:
             all_gather_single(
                 global_tokens,
@@ -758,11 +774,39 @@ _USE_DP_GATHERV = get_bool_env_var("SGLANG_DP_USE_GATHERV")
 _DP_GATHER_FP8_GROUP = 128
 # Grow-only gathered fp8 payload / scales buffers, keyed by device.
 _dp_gather_fp8_bufs: dict = {}
+_dp_gather_max_fp8_bufs: dict = {}
+_dp_gather_max_fp8_retired: list = []
 
 
 @functools.lru_cache(maxsize=1)
 def _use_dp_gather_fp8() -> bool:
     return envs.SGLANG_ENABLE_DP_GATHER_FP8.get()
+
+
+@functools.lru_cache(maxsize=1)
+def _use_dp_gather_fp8_max_len() -> bool:
+    return envs.SGLANG_ENABLE_DP_GATHER_FP8_DECODE.get()
+
+
+def _get_dp_gather_max_fp8_bufs(
+    global_rows: int, local_rows: int, packed_bytes: int, device: torch.device
+):
+    key = (str(device), packed_bytes)
+    bufs = _dp_gather_max_fp8_bufs.get(key)
+    if bufs is None or bufs[0].shape[0] < global_rows or bufs[1].shape[0] < local_rows:
+        if bufs is not None:
+            # Keep previously captured buffer addresses alive for CUDA graphs.
+            _dp_gather_max_fp8_retired.append(bufs)
+        bufs = (
+            torch.empty(
+                (max(global_rows, 256), packed_bytes), dtype=torch.uint8, device=device
+            ),
+            torch.empty(
+                (max(local_rows, 32), packed_bytes), dtype=torch.uint8, device=device
+            ),
+        )
+        _dp_gather_max_fp8_bufs[key] = bufs
+    return bufs[0][:global_rows], bufs[1][:local_rows]
 
 
 def _get_dp_gather_fp8_bufs(rows: int, hidden: int, device: torch.device):
@@ -786,8 +830,9 @@ def _dequant_per_token_group_fp8_kernel(
     q_ptr,
     s_ptr,
     out_ptr,
+    q_row_stride,
+    s_row_stride,
     HIDDEN: tl.constexpr,
-    NGROUPS: tl.constexpr,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -799,8 +844,10 @@ def _dequant_per_token_group_fp8_kernel(
     for start in tl.static_range(0, HIDDEN, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < HIDDEN
-        qv = tl.load(q_ptr + row * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
-        sv = tl.load(s_ptr + row * NGROUPS + offs // GROUP, mask=mask, other=0.0)
+        qv = tl.load(q_ptr + row * q_row_stride + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        sv = tl.load(s_ptr + row * s_row_stride + offs // GROUP, mask=mask, other=0.0)
         tl.store(out_ptr + row * HIDDEN + offs, (qv * sv).to(tl.bfloat16), mask=mask)
 
 
@@ -852,6 +899,45 @@ def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     )
 
 
+def _dp_gather_via_all_gather_fp8(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+):
+    """Graph-safe packed fp8 wire format for MAX_LEN all_gather_into_tensor."""
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    local_rows, hidden = local_tokens.shape
+    global_rows = global_tokens.shape[0]
+    ngroups = hidden // _DP_GATHER_FP8_GROUP
+    packed_bytes = hidden + ngroups * 4
+
+    q, s = sglang_per_token_group_quant_fp8(
+        local_tokens.contiguous(), _DP_GATHER_FP8_GROUP
+    )
+    g_packed, l_packed = _get_dp_gather_max_fp8_bufs(
+        global_rows, local_rows, packed_bytes, global_tokens.device
+    )
+    l_packed[:, :hidden].copy_(q.view(torch.uint8))
+    l_packed[:, hidden:].view(torch.float32).copy_(s)
+
+    get_parallel().tp_group.all_gather_into_tensor(g_packed, l_packed)
+
+    q_view = g_packed[:, :hidden].view(torch.float8_e4m3fn)
+    s_view = g_packed[:, hidden:].view(torch.float32)
+    _dequant_per_token_group_fp8_kernel[(global_rows,)](
+        q_view,
+        s_view,
+        global_tokens,
+        q_view.stride(0),
+        s_view.stride(0),
+        HIDDEN=hidden,
+        GROUP=_DP_GATHER_FP8_GROUP,
+        BLOCK=2048,
+    )
+
+
 def _dp_gather_via_all_gatherv_fp8(
     global_tokens: torch.Tensor,
     local_real: torch.Tensor,
@@ -882,8 +968,9 @@ def _dp_gather_via_all_gatherv_fp8(
         gq.view(torch.float8_e4m3fn),
         gs,
         global_tokens,
+        hidden,
+        hidden // _DP_GATHER_FP8_GROUP,
         HIDDEN=hidden,
-        NGROUPS=hidden // _DP_GATHER_FP8_GROUP,
         GROUP=_DP_GATHER_FP8_GROUP,
         BLOCK=2048,
     )
