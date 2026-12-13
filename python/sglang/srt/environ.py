@@ -1128,6 +1128,17 @@ class Envs:
     # input anyway, but router/shared-expert reads see rounded values, so this
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
+    # Collapse equal-size contiguous reduce_scatterv calls directly to native
+    # ncclReduceScatter instead of per-rank ncclReduce loops.
+    SGLANG_DP_FAST_COLLECTIVE = EnvBool(True)
+    # Reset prefill_decode_interval in lockstep when all DP ranks have no running decode.
+    SGLANG_DP_IDLE_INTERVAL_RESET = EnvBool(True)
+    # Cap chunked_prefill_size when any DP rank is decoding (<= 0 disables capping).
+    SGLANG_DP_DECODE_PROTECT_CHUNK = EnvInt(2048)
+    # Row threshold switching SM120 MXFP8 dense linears from b12x (decode) to CUTLASS (prefill).
+    SGLANG_SM120_MXFP8_CUTLASS_MIN_M = EnvInt(768)
+    # Use bitwise-exact Triton kernel for DeepSeek-V4.1 mHC post when T > 384 on CUDA.
+    SGLANG_OPT_MHC_POST_TRITON = EnvBool(True)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated

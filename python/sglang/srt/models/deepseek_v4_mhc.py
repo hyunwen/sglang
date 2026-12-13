@@ -28,6 +28,8 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 import msgspec
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
@@ -579,6 +581,104 @@ def _combine(
 # ---------------------------------------------------------------------------
 
 
+@triton.jit
+def _post_torch_exact(p, x, c0, r0, c1, r1, c2, r2, c3, r3):
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .f32 px, m0, m1, m2, m3, s0, s1, s2;
+            mul.rn.f32 px, $1, $2;
+            mul.rn.f32 m0, $3, $4;
+            mul.rn.f32 m1, $5, $6;
+            mul.rn.f32 m2, $7, $8;
+            mul.rn.f32 m3, $9, $10;
+            add.rn.f32 s0, m0, m1;
+            add.rn.f32 s1, s0, m2;
+            add.rn.f32 s2, s1, m3;
+            add.rn.f32 $0, px, s2;
+        }
+        """,
+        constraints="=f,f,f,f,f,f,f,f,f,f,f",
+        args=[p, x, c0, r0, c1, r1, c2, r2, c3, r3],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _mhc_post_exact_kernel(
+    X,
+    RES,
+    POST,
+    COMB,
+    OUT,
+    M,
+    H: tl.constexpr,
+    BM: tl.constexpr,
+    BH: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_h * BH + tl.arange(0, BH)
+    rmask = rows < M
+    cmask = cols < H
+    mask = rmask[:, None] & cmask[None, :]
+
+    rows64 = rows.to(tl.int64)
+    x = tl.load(X + rows64[:, None] * H + cols[None, :], mask=mask, other=0.0).to(
+        tl.float32
+    )
+    r0 = tl.load(
+        RES + (rows64[:, None] * 4 + 0) * H + cols[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    r1 = tl.load(
+        RES + (rows64[:, None] * 4 + 1) * H + cols[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    r2 = tl.load(
+        RES + (rows64[:, None] * 4 + 2) * H + cols[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    r3 = tl.load(
+        RES + (rows64[:, None] * 4 + 3) * H + cols[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+
+    for i in tl.static_range(4):
+        p = tl.load(POST + rows64 * 4 + i, mask=rmask, other=0.0)[:, None]
+        c0 = tl.load(COMB + rows64 * 16 + 0 * 4 + i, mask=rmask, other=0.0)[:, None]
+        c1 = tl.load(COMB + rows64 * 16 + 1 * 4 + i, mask=rmask, other=0.0)[:, None]
+        c2 = tl.load(COMB + rows64 * 16 + 2 * 4 + i, mask=rmask, other=0.0)[:, None]
+        c3 = tl.load(COMB + rows64 * 16 + 3 * 4 + i, mask=rmask, other=0.0)[:, None]
+        u = _post_torch_exact(p, x, c0, r0, c1, r1, c2, r2, c3, r3).to(tl.bfloat16)
+        tl.store(OUT + (rows64[:, None] * 4 + i) * H + cols[None, :], u, mask=mask)
+
+
+def _mhc_post_exact(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb: torch.Tensor,
+) -> torch.Tensor:
+    """Fused bitwise-exact Triton mHC post for wide prefill batches (avoids [T, 4, 4, H] broadcast)."""
+    m, h = x.shape
+    out = torch.empty_like(residual)
+    bm, bh = 32, 128
+    _mhc_post_exact_kernel[(triton.cdiv(m, bm), triton.cdiv(h, bh))](
+        x,
+        residual,
+        post_mix,
+        comb,
+        out,
+        m,
+        H=h,
+        BM=bm,
+        BH=bh,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
+
+
 def post(
     cfg: HcConfig,
     x: torch.Tensor,
@@ -636,6 +736,30 @@ def post(
         from sglang.kernels.ops.layernorm.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
+
+    if (
+        envs.SGLANG_OPT_MHC_POST_TRITON.get()
+        and not _is_hip
+        and not _is_npu
+        and not _is_xpu
+        and x.is_cuda
+        and x.dim() == 2
+        and x.shape[0] > 384
+        and cfg.mult == 4
+        and x.shape[1] % 128 == 0
+        and x.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and post_mix.dtype == torch.float32
+        and comb.dtype == torch.float32
+        and residual.shape == (x.shape[0], 4, x.shape[1])
+        and post_mix.shape == (x.shape[0], 4)
+        and comb.shape == (x.shape[0], 4, 4)
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and post_mix.is_contiguous()
+        and comb.is_contiguous()
+    ):
+        return _mhc_post_exact(x, residual, post_mix, comb)
 
     if _is_hip:
         from aiter.ops.mhc import mhc_post

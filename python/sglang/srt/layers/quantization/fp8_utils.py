@@ -989,11 +989,22 @@ def can_serve_block_fp8_as_mxfp8(
 
 
 def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
-    # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
-    # K % 128 == 0.
-    backend = "b12x" if weight.shape[1] % 128 == 0 else "cutlass"
+    """Dispatch SM120 MXFP8 dense linears between pinned b12x (decode/small M) and CUTLASS (prefill)."""
+    rows = input.numel() // input.shape[-1] if input.shape[-1] else 0
+    cutlass_min_m = envs.SGLANG_SM120_MXFP8_CUTLASS_MIN_M.get()
+    if weight.shape[1] % 128 == 0 and rows < cutlass_min_m:
+        backend = "b12x"
+        kwargs.pop("pin_tactic", None)
+        pin_tactic = True
+    else:
+        backend = "cutlass"
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        pin_tactic = kwargs.pop("pin_tactic", batch_invariant_or_deterministic())
     return flashinfer_mxfp8_blockscaled_linear(
-        input, weight, *args, backend=backend, pin_tactic=True, **kwargs
+        input, weight, *args, backend=backend, pin_tactic=pin_tactic, **kwargs
     )
 
 

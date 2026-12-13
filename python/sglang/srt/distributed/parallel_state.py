@@ -1315,6 +1315,15 @@ class GroupCoordinator:
             else:
                 assert output.shape == output_shape
 
+            if (
+                sizes is not None
+                and envs.SGLANG_DP_FAST_COLLECTIVE.get()
+                and all(s == sizes[0] for s in sizes)
+                and input_.is_contiguous()
+                and output.is_contiguous()
+            ):
+                sizes = None
+
             pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
             return output
 

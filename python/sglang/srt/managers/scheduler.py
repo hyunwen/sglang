@@ -1496,8 +1496,16 @@ class Scheduler(
         # idles the GPU between chunks. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
+        dp_state = getattr(
+            getattr(self, "dp_attn_adapter", None), "dp_decode_state", None
+        )
+        no_dp_decodes = not self.require_mlp_sync or (
+            envs.SGLANG_DP_IDLE_INTERVAL_RESET.get()
+            and dp_state is not None
+            and not dp_state.any_running_decode
+        )
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
+            nothing_decodes and no_dp_decodes
         ):
             self._prefill_decode_interval_remaining = 0
             return False
@@ -4394,6 +4402,11 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
+        if self.require_mlp_sync:
+            self.dp_attn_adapter.dp_decode_state.local_has_running_decode = not (
+                running_batch.is_empty() or running_batch.is_prefill_only
+            )
+
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
@@ -4650,6 +4663,23 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if (
+            self.require_mlp_sync
+            and chunked_prefill_size is not None
+            and chunked_prefill_size > 0
+        ):
+            protect_chunk = envs.SGLANG_DP_DECODE_PROTECT_CHUNK.get()
+            if protect_chunk > 0:
+                dp_state = getattr(
+                    getattr(self, "dp_attn_adapter", None), "dp_decode_state", None
+                )
+                local_decoding = not (
+                    running_batch.is_empty() or running_batch.is_prefill_only
+                )
+                if local_decoding or (
+                    dp_state is not None and dp_state.any_running_decode
+                ):
+                    chunked_prefill_size = min(chunked_prefill_size, protect_chunk)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic

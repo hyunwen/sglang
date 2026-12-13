@@ -64,6 +64,7 @@ class PyNcclCommunicator:
             self.world_size = group.world_size
 
         self.group = group
+        self._group_depth = 0
 
         # if world_size == 1, no need to create communicator
         if self.world_size == 1:
@@ -216,7 +217,7 @@ class PyNcclCommunicator:
         if sizes is not None:
             split_offset = 0
 
-            self.nccl.ncclGroupStart()
+            self.group_start()
             for root, split_size in enumerate(sizes):
                 dst_slice = output_tensor[split_offset : split_offset + split_size]
                 self.nccl.ncclBroadcast(
@@ -229,7 +230,7 @@ class PyNcclCommunicator:
                     cudaStream_t(stream.cuda_stream),
                 )
                 split_offset += split_size
-            self.nccl.ncclGroupEnd()
+            self.group_end()
         else:
             self.nccl.ncclAllGather(
                 buffer_type(input_tensor.data_ptr()),
@@ -260,7 +261,7 @@ class PyNcclCommunicator:
 
         if sizes is not None:
             split_offset = 0
-            self.nccl.ncclGroupStart()
+            self.group_start()
             for root, split_size in enumerate(sizes):
                 chunk = input_tensor[split_offset : split_offset + split_size, ...]
 
@@ -275,7 +276,7 @@ class PyNcclCommunicator:
                     cudaStream_t(stream.cuda_stream),
                 )
                 split_offset += split_size
-            self.nccl.ncclGroupEnd()
+            self.group_end()
         else:
             self.nccl.ncclReduceScatter(
                 buffer_type(input_tensor.data_ptr()),
@@ -408,10 +409,18 @@ class PyNcclCommunicator:
         return self.nccl.ncclCommWindowDeregister(self.comm, window)
 
     def group_start(self):
-        self.nccl.ncclGroupStart()
+        """Start an NCCL group, nesting cleanly across nested calls."""
+        if self._group_depth == 0:
+            self.nccl.ncclGroupStart()
+        self._group_depth += 1
 
     def group_end(self):
-        self.nccl.ncclGroupEnd()
+        """End an NCCL group when the outermost nested scope closes."""
+        if self._group_depth <= 0:
+            return
+        self._group_depth -= 1
+        if self._group_depth == 0:
+            self.nccl.ncclGroupEnd()
 
     @contextmanager
     def change_state(self, enable: Optional[bool] = None):

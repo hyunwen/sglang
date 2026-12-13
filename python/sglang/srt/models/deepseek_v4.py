@@ -4946,7 +4946,9 @@ class DeepseekV4ForCausalLM(
                 # No swizzled MXFP8 scale buffer: these kept the block-FP8 fallback.
                 continue
             backend = method.mxfp8_dense_backend
-            if backend is None or not backend.is_flashinfer_cutedsl():
+            if backend is None or not (
+                backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()
+            ):
                 continue
             if method.block_fp8_as_mxfp8:
                 # Deterministic execution keeps its pinned tactic.
