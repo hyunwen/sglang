@@ -10,12 +10,13 @@
 
 ## 一、Git 分支结构与改动清单
 
-在 `https://github.com/hyunwen/sglang.git` 上提供两个干净可独立切换的分支：
+在 `https://github.com/hyunwen/sglang.git` 上提供三个按定位严格叠栈（`rebase`）的分支：
 
-| 分支名 | Base / 关系 | 定位 | 含文件与改动规模 |
+| 分支名 | Base / 关系 | 定位 | 核心改动摘要 |
 |---|---|---|---|
-| **`perf/rtx6000d-v41-lossless`** | 基于正式 `v1.0.0` (`168f85b3a1`) | **Stage 1（100% 严格无损）+ 部署包** | 核心 `9 文件 +316/-20` + `scripts/rtx6000d_v41/` 独立部署包 |
-| **`perf/rtx6000d-v41-s1a`** | 叠于 `perf/rtx6000d-v41-lossless` 之上 | **Stage 2A（低损高跨 UPI ROI）** | 追加 `2 文件 +94/-4`（Decode 图内 Packed FP8 `dp_gather`） |
+| **`perf/rtx6000d-v41-lossless`** | 基于正式 `v1.0.0` (`168f85b3a1`) | **Stage 1 纯无损底座 + 部署包** | `W4-3`、`W4-1`、`CUTLASS Prefill`、`mhc_post_exact`、`MXFP4 288→384`（供未来 `8P` 用）；启动默认走实测单机更优的 **`humming` + `0.85`** |
+| **`perf/rtx6000d-v41-prod`** | 叠于 `perf/rtx6000d-v41-lossless` | **8×6000D 生产主分支（推荐）** | 原生合入经 8×6000D 实测验证的 **SM120 fused MXFP4 DSA Indexer + TP8 原生 FP8 `wo_a`**（不改 `humming` MoE，不接管 `b12x`/`Recall`/`SPS`，带一键关闭 env） |
+| **`perf/rtx6000d-v41-s1a`** | 叠于 `perf/rtx6000d-v41-prod` | **可选跨 UPI FP8 压测分支（默认全关）** | 仅作保留：将 **`SGLANG_ENABLE_DP_GATHER_FP8_DECODE`** 从存在多卡越界缺陷的 Prefill `SGLANG_ENABLE_DP_GATHER_FP8` 彻底解耦，默认全关 `0` |
 
 对应离线 patch 也保留于工作区 `patches/rtx6000d_v41/` 目录（若需手工 `git apply` 到已有目录）。
 
@@ -39,12 +40,17 @@
 | **1B (`W4-1` + `Protect 2048`)** | `python/sglang/srt/managers/scheduler.py`<br>`python/sglang/srt/managers/scheduler_components/dp_attn.py` | 上游开启 `--prefill-decode-interval 20` 时 `nothing_decodes and not self.require_mlp_sync` 令 DP 模式即使全卡空闲也在每个 Prefill chunk 间空等 20 步。我们在 `MLPSyncBatchInfo` 复用现有 all-gather 新增第 13 列 `has_running_decode` 与可变状态 `DPDecodeState`（同时兼容开启/关闭 DSpark）：全 8 卡无活跃 Decode 时锁步归零 interval，配合 `--chunked-prefill-size 32768` 拉满冷 Prefill；只要任意卡存在活跃 Decode（本地或远端）立刻恢复 interval=20 保护并将 chunk 动态限缩至 `2048` 保护 TPOT。 | **100% 纯调度无损**<br>回滚：`SGLANG_DP_IDLE_INTERVAL_RESET=0`<br>`SGLANG_DP_DECODE_PROTECT_CHUNK=0` |
 | **1C (CUTLASS Prefill + Autotune)** | `python/sglang/srt/layers/quantization/fp8_utils.py`<br>`python/sglang/srt/models/deepseek_v4.py` | 上游 `_b12x_or_cutlass_mxfp8_linear` 把所有 `K % 128 == 0` 全部塞给小批 kernel `b12x`（实测 `M=49152` 时 `1,156 ms` vs CUTLASS `815 ms`/40 层），且 `autotune_prefill_kernels()` 跳过 `is_flashinfer_cutlass()`。修改按 `rows < 768 -> pinned b12x`、`rows >= 768 -> autotuned cutlass` 分流，并修复开启 `autotune_prefill_kernels()` 后 `fp8.py` 传入 `pin_tactic` 导致与硬编码 `pin_tactic=True` 冲突的 `TypeError`。 | **100% 同权重等价计算**<br>调参：`SGLANG_SM120_MXFP8_CUTLASS_MIN_M=768` |
 | **1D (`mhc_post_exact`)** | `python/sglang/srt/models/deepseek_v4_mhc.py` | `T > 384` 时 `deepseek_v4_mhc.post` 退回 PyTorch `post_torch_impl`，构造 `[T, 4, 4, 5120]` 广播中间张量造成 `60.1 ms` + **`22.5 GiB` 瞬时峰值显存**，与 `32K` chunk + `0.85` 显存利用率组合极易 OOM。移植开源 `xtier` 基于 FP32 `rn` PTX 指令树的 Triton `_mhc_post_exact_kernel`，消除临时广播显存尖刺。 | **FP32 精确逐位对齐无损**<br>回滚：`SGLANG_OPT_MHC_POST_TRITON=0` |
-| **1E (`MXFP4 pad(128)`)** | `python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py` | `DP8 + EP1` 下路由专家维 `2304 / 8 = 288` 无法被 `128` 整除，上游 `Mxfp4FlashinferCutlassMoEMethod.create_weights` 直接抛 `ValueError`，迫使用户改用 `--moe-runner-backend humming`（其 `humming_utils.py` 默认走未量化 BF16 激活 `W4A16` 且 `pad_n_to_multiple=256`，每卡额外吞掉约 `4.98 GiB` 显存并拖慢 Decode 带宽）。现仅放行 `intermediate % 32 == 0` 并在 `process_weights_after_loading` 中对 `w13`（`[up; gate]` 分半对齐）与 `w2` 做 `round_up(288, 128) = 384` 零权重填充 + `1.0`（`0x7f`）E8M0 scale 填充（再交由 `block_scale_interleave`），解锁 SM120 原生 `flashinfer_mxfp4`（`MXFP8 × MXFP4`）。 | **100% 数学无损（`silu(0)*0=0`）**<br>A/B 切换：`MOE_RUNNER_BACKEND=humming` |
+| **1E (`MXFP4 pad(128)`)** | `python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py` | `DP8 + EP1` 下路由专家维 `2304 / 8 = 288` 无法被 `128` 整除，上游 `Mxfp4FlashinferCutlassMoEMethod.create_weights` 直接抛 `ValueError`。放行 `intermediate % 32 == 0` 并在 `process_weights_after_loading` 对 `w13` / `w2` 做 `288 → 384` 零填充 + `1.0`（`0x7f`）E8M0 scale 对齐。<br>**8×6000D 实测结论**：相比 `humming`（`1.0.0` 已在 `humming_utils.py` 中对 `w13=576→768, w2=288→384` 对齐），`flashinfer_mxfp4` Prefill 快 `8–20%`、cold TTFT `-11–19%`，但 `cutlass_fused_moe` 动态 ~`3.84 GiB` workspace 导致 `0.85` 下 `c=64` prefill OOM、`0.82` KV 容量 `-65%` 且 `c<=8` Decode 慢 `5–10%`。因此单机默认继续使用 **`MOE_RUNNER_BACKEND=humming`**，该补丁保留供未来双机 PD 分离的 **`8P` Prefill 节点**启用。 | **100% 数学无损（`silu(0)*0=0`）**<br>单机默认 `humming`；`8P` 切换 `MOE_RUNNER_BACKEND=flashinfer_mxfp4` |
 
-### 3. Stage 2A（低损高跨 UPI 收益，`dp_attention.py` `+94/-4` 行）
+### 3. `perf/rtx6000d-v41-prod`（实测生产主分支：`lossless + SM120 Indexer + FP8 wo_a`）
+8×6000D 在保持 `humming` MoE（`0.85`）不变的前提下，仅合入两项 SM120 Attention/Indexer 内核优化即可获得显著且稳定的 Decode 与容量收益（PPL 全程 `±0.1%` 优于 `0.5%` 门限、`64/64` 通过）：
+- **2B-1（`SGLANG_SM120_FUSED_INDEXER=1`）**：集成 FlashInfer Apache-2.0 `experimental/sm120_dsa_indexer` 融合 MXFP4 Prefill / Paged Decode Top-K（含 `csrc/`），替换 `FullTopKIndexer._deep_gemm_prefill` 的 FP32 logits 实体化及 `DenseBlocksBackend` 的 Triton BF16 反量化退回，低并发贡献最大。
+- **2B-2（`SGLANG_DSV41_WO_A_TRITON=1`）**：针对 TP8 `(1, 1024, 4096)` 未命中官方 TP4 `(2, 1024, 4096)` fast_path 的问题，在加载校验逐比特无误（`fp8 * e8m0_scale == bf16` 且相对误差 ≤ `1e-3`）时保留原生 `[32,32]` FP8 权重与 Triton 分组 einsum，节省 `1.25 GiB` 显存（配合 Indexer 使 KV 净增 `+6.2%`：`6.95M → 7.38M tok/rank`）。
+- **组合实测**：`8k c=1` `ms/step` `29.5 → 25.3 (-14.2%)`、`c=32 -5.6%`、`c=64 -1.4%`、`128k c=64 -7.5% (TPOT -4%)`。任意时刻可设 `SGLANG_SM120_FUSED_INDEXER=0`、`SGLANG_DSV41_WO_A_TRITON=0` 一键退回纯 `lossless + humming`。
+
+### 4. `perf/rtx6000d-v41-s1a`（可选低损分支，默认全关 `0`）
 - **改动文件**：`python/sglang/srt/layers/dp_attention.py`、`python/sglang/srt/environ.py`
-- **原因与机制**：上游 `SGLANG_ENABLE_DP_GATHER_FP8=1` 仅覆盖了 Prefill 的 `_dp_gather_via_all_gatherv`（`SUM_LEN`）；Decode CUDA Graph 与 ReplayTail 均走 `MAX_LEN` 的 `_dp_gather_via_all_gather`，仍在跨 14.8 GB/s UPI 发送全量 BF16（`10,240 B/行`）。Stage 2A 将 `_dp_gather_via_all_gather_fp8` 打包为定长 `[M, 5280] uint8` 缓冲（`5,120 B FP8 + 160 B FP32 scales`），用**单次** `all_gather_into_tensor` 聚集后由统一泛化 stride 的 `_dequant_per_token_group_fp8_kernel` 解回 BF16；静态缓冲采用保底尺寸且扩容保留旧址（`_dp_gather_max_fp8_retired`）保证 CUDA Graph 捕获地址永不悬空。
-- **可控与回滚**：仅当 `SGLANG_ENABLE_DP_GATHER_FP8=1` **且** `SGLANG_ENABLE_DP_GATHER_FP8_DECODE=1` 时生效；设 `SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0` 可单独关闭解码期、仅保留 Prefill FP8；全部设 `0` 立即退回 Stage 1 纯无损。
+- **原因与机制**：Decode CUDA Graph 内将 `dp_gather` 由全量 BF16（`10,240 B/行`）打包压缩为定长 FP8 + FP32 scales（`5,280 B/行`）。实测 PPL `+0.07%`、`c=64 -6.3%` 但 `c=8/32` 在跨 session `±10%` 噪声内；同时排查出上游 `SGLANG_ENABLE_DP_GATHER_FP8=1`（Prefill FP8 `gatherv`）在 `>= 2` DP rank 同时有数据时触发 CUDA 越界崩溃。因此本分支已将 `SGLANG_ENABLE_DP_GATHER_FP8_DECODE` 与 Prefill `SGLANG_ENABLE_DP_GATHER_FP8` **彻底解耦**，且两者默认均设为 `False`。
 
 ### 4. 明确不合入的已证伪项（避坑）
 - ❌ `W4-2` 共享内存忙轮询（实测把 scheduler CPU 推高至 `65%` / `dp_controller` `94%`）
@@ -82,30 +88,37 @@ cd sglang
    STAGE=stage0 HOST_RAM_MODE=256g_cpu \
    bash scripts/rtx6000d_v41/launch_v41_rtx6000d.sh
    ```
-2. **Stage 1 严格无损测试**（当前分支 `perf/rtx6000d-v41-lossless`）：
+2. **Stage 1 严格无损对照（分支 `perf/rtx6000d-v41-lossless`，`humming + 0.85`）**：
    ```bash
    git checkout perf/rtx6000d-v41-lossless
    MODEL_PATH=/data/models/DeepSeek-V4.1-Flash \
-   STAGE=stage1 HOST_RAM_MODE=256g_cpu \
+   STAGE=stage1 HOST_RAM_MODE=512g_cpu \
    bash scripts/rtx6000d_v41/launch_v41_rtx6000d.sh
    ```
-   - 若加载 OOM 换 `HOST_RAM_MODE=256g_nvme`；2 天后内存到 `512 GiB` 换 `HOST_RAM_MODE=512g_cpu`。
-3. **Stage 2A 微有损 `S1a` FP8 `dp_gather` 测试**（切到 `perf/rtx6000d-v41-s1a`）：
+3. **生产主分支（推荐日常线上：**`perf/rtx6000d-v41-prod`**，`humming + SM120 Indexer + FP8 wo_a`）**：
+   ```bash
+   git checkout perf/rtx6000d-v41-prod
+   MODEL_PATH=/data/models/DeepSeek-V4.1-Flash \
+   STAGE=prod HOST_RAM_MODE=512g_cpu \
+   bash scripts/rtx6000d_v41/launch_v41_rtx6000d.sh
+   ```
+   - 256 GiB 内存过渡期同样设 `HOST_RAM_MODE=256g_cpu`（OOM 时 fallback `256g_nvme`）。
+4. **Stage 2A 可选仅 Decode FP8 `dp_gather`（分支 `perf/rtx6000d-v41-s1a`，默认关）**：
    ```bash
    git checkout perf/rtx6000d-v41-s1a
    MODEL_PATH=/data/models/DeepSeek-V4.1-Flash \
    STAGE=stage2a HOST_RAM_MODE=512g_cpu \
    bash scripts/rtx6000d_v41/launch_v41_rtx6000d.sh
    ```
-   - 可用 `SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0` 单独做“仅 Prefill FP8 vs Prefill+Decode FP8 (`S1a`)” A/B 对比。
-4. **验收指标与下一步取舍**：
+   - `STAGE=stage2a` 仅开 `SGLANG_ENABLE_DP_GATHER_FP8_DECODE=1`，**保持 Prefill `SGLANG_ENABLE_DP_GATHER_FP8=0` 关闭**，避开上游 Prefill FP8 gatherv 多卡越界缺陷。
+5. **验收指标与后续 PD 规划**：
    - **质量门禁**：相对 Stage 1 无损基线，3 段代码语料 PPL 偏差需 **≤ ±0.5%**，`cap len: 1.00 = 0`，0 OOM。
-   - **性能对照**：冷 Prefill（`8×80K` / `8K×64` 两阶段 TTFT & tok/s）、混跑活跃 Decode 保护（`C1/C8/C32/C64` TPOT）及 Coding Agent 回放（`curl http://127.0.0.1:8000/router_stats` 看 `sticky_hit_rate_pct`）。
-   - **Stage 2B/2C 决策**：若 Stage 2A 后仍需进一步压榨单流 TPOT，可再外部无侵入试用 [`xtier`](https://github.com/a775828b-dot/xtier) 的 `dsa_indexer_sm120` / `wo_a` / `draft_lmhead_fp8`；若高并发长上下文遇 `~55M` KV 池不足，再评估接入 FlashInfer `V41_FP4` 混合 KV（需同步升级 FlashInfer ≥ `0.7.6` 并做 ~100–150 行适配）。
+   - **性能对照**：冷 Prefill（`8×80K` / `8K×64` 两阶段 TTFT & tok/s）、混跑活跃 Decode 保护（`C1/C8/C32/C64` TPOT）、KV 池容量（`tok/rank`）及 Coding Agent 回放（`curl http://127.0.0.1:8000/router_stats` 看 `sticky_hit_rate_pct`）。
+   - **双机 PD 分离与超长 KV 演进**：后续扩展双机 RDMA `8P + 8D` 时，`8P` Prefill 节点可设 `MOE_RUNNER_BACKEND=flashinfer_mxfp4` 吃满大 M Prefill（+20% / TTFT -11~19%），`8D` Decode 节点锁死 **`perf/rtx6000d-v41-prod`**（`humming + Indexer + FP8 wo_a`）；若高并发长上下文超单机 `7.38M tok/rank` FP8 KV 上限，再评估升级 FlashInfer ≥ `0.7.6` 接入 `V41_FP4` 混合 KV。
 
 ---
 
 ## 五、本机已跑验证 vs 实机待验边界
 
-- **本机 Windows 已通过检查**：`bash -n launch_v41_rtx6000d.sh` 语法检查（exit 0，LF 换行）、8 个修改后 SGLang 文件的 AST/字节码编译、`dp_sticky_proxy.py` + `tf500_dp_router.py` HTTP/SSE 桩全链路粘性回放、以及 CPU PyTorch 2.3.1 + 轻量级 Triton/CUDA 桩对 Stage 1/Stage 2A 核心调度、路由、嵌套 group、打包解包分支逻辑的单测。
-- **需在问天 8×6000D 实机完成验证**：GPU CUDA/Triton 内核编译运行、8 卡 NCCL 跨 UPI 集合实测延迟，以及冷 Prefill / 混跑 Decode / Coding Agent 真实模型 PPL 与吞吐对比。
+- **本机 Windows 已通过检查**：`bash -n launch_v41_rtx6000d.sh` 语法检查（exit 0，LF 换行）、修改后 SGLang 核心文件的 AST/字节码编译、`dp_sticky_proxy.py` + `tf500_dp_router.py` HTTP/SSE 桩全链路粘性回放、以及 CPU PyTorch 2.3.1 + 轻量级 Triton/CUDA 桩对核心调度、路由、嵌套 group、打包解包、128 对齐 pad 及 `wo_a`/SM120 Indexer 接入的单测。
+- **需在问天 8×6000D 实机完成验证**：GPU CUDA/Triton 内核（含 `sm120_dsa_indexer` `.cu` JIT）编译与执行、8 卡 NCCL 跨 UPI 集合延迟、以及全并发 matrix PPL 与吞吐对比。

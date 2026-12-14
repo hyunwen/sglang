@@ -11,10 +11,13 @@ set -euo pipefail
 #   HOST_RAM_MODE=256g_cpu \
 #   bash launch_v41_rtx6000d.sh
 #
-# Staging ladder (lossless-first -> controlled near-lossless):
-#   STAGE=stage0   : Baseline SGLang 1.0.0 config fixes only (0 patch, lossless)
-#   STAGE=stage1   : Requires branch perf/rtx6000d-v41-lossless (100% lossless)
-#   STAGE=stage2a  : Requires branch perf/rtx6000d-v41-s1a (enables FP8 dp_gather)
+# Staging ladder (lossless-first -> verified Decode prod -> optional S1a):
+#   STAGE=stage0   : Baseline SGLang 1.0.0 config fixes only (Stage 1 toggles disabled)
+#   STAGE=stage1   : Pure lossless Stage 1 (perf/rtx6000d-v41-lossless, Humming MoE)
+#   STAGE=prod     : Recommended 8x6000D Decode/Agent stack (perf/rtx6000d-v41-prod:
+#                    lossless Humming + SM120 fused MXFP4 DSA indexer + FP8 wo_a)
+#   STAGE=stage2a  : Optional S1a Decode FP8 dp_gather (perf/rtx6000d-v41-s1a;
+#                    decoupled from prefill FP8 gatherv crash, default OFF)
 #
 # Host RAM transition (189 GB Engram table):
 #   HOST_RAM_MODE=256g_cpu  : Today 256 GiB - try per_node memfd after drop_caches
@@ -32,7 +35,11 @@ PROXY_HOST="${PROXY_HOST:-0.0.0.0}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 SERVED_MODEL="${SERVED_MODEL:-deepseek-v41-flash}"
 MEM_FRACTION="${MEM_FRACTION:-0.85}"
-MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-flashinfer_mxfp4}"
+# Humming already pads V4.1 TP8 intermediate 288 -> 384 (w13: 576->768, w2: 288->384)
+# without cutlass_fused_moe's ~3.84 GiB dynamic workspace, holding 0.85 (6.95M+ KV)
+# and winning Decode c<=8. Switch MOE_RUNNER_BACKEND=flashinfer_mxfp4 for future
+# Prefill-only 8P PD nodes (+20% Prefill / -11~19% cold TTFT via 288->384 patch).
+MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-humming}"
 CHUNK_SIZE="${CHUNK_SIZE:-32768}"
 PROTECT_CHUNK="${PROTECT_CHUNK:-2048}"
 PREFILL_DECODE_INTERVAL="${PREFILL_DECODE_INTERVAL:-20}"
@@ -94,9 +101,14 @@ else
   export SGLANG_SM120_MXFP8_CUTLASS_MIN_M="${SGLANG_SM120_MXFP8_CUTLASS_MIN_M:-768}"
   export SGLANG_OPT_MHC_POST_TRITON="${SGLANG_OPT_MHC_POST_TRITON:-1}"
   if [[ "${STAGE}" == "stage2a" ]]; then
-    export SGLANG_ENABLE_DP_GATHER_FP8="${SGLANG_ENABLE_DP_GATHER_FP8:-1}"
+    # Decode-only S1a; keep prefill SGLANG_ENABLE_DP_GATHER_FP8=0 (multi-rank OOB crash upstream).
+    export SGLANG_ENABLE_DP_GATHER_FP8="${SGLANG_ENABLE_DP_GATHER_FP8:-0}"
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE="${SGLANG_ENABLE_DP_GATHER_FP8_DECODE:-1}"
-    echo "[launch] Stage 2A ENABLED: Packed FP8 dp_gather (SUM_LEN + MAX_LEN S1a)"
+    echo "[launch] Stage 2A ENABLED: Packed FP8 dp_gather decode-only (S1a)"
+  elif [[ "${STAGE}" == "prod" ]]; then
+    export SGLANG_ENABLE_DP_GATHER_FP8=0
+    export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
+    echo "[launch] PROD mode: Humming MoE + SM120 fused DSA indexer + FP8 wo_a (S1a OFF)"
   else
     export SGLANG_ENABLE_DP_GATHER_FP8=0
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
