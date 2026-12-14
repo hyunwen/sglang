@@ -522,8 +522,14 @@ def try_sm120_full_topk_prefill(token_to_kv_pool: Any, inputs: Any) -> bool:
         return False
     if not is_sm120_dsa_indexer_available():
         return False
+    # ragged_mxfp4_topk computes causal bounds as q_causal_offsets[req] + local_row
+    # (stride 1). Interleaved/sharded CP ranks hold strided query positions, so
+    # fall back to SGLang's CP-aware FullTopKIndexer path whenever CP is active.
+    from sglang.srt.layers.cp.base import get_cp_strategy
+
     if (
         inputs.row_shard is not None
+        or get_cp_strategy() is not None
         or inputs.compress_ratio not in (1, 2)
         or inputs.indexer.index_topk > _MAX_TOP_K
         or inputs.indexer.n_local_heads not in (32, 64)

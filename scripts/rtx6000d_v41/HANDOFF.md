@@ -114,7 +114,7 @@ cd sglang
 5. **验收指标与后续 PD 规划**：
    - **质量门禁**：相对 Stage 1 无损基线，3 段代码语料 PPL 偏差需 **≤ ±0.5%**，`cap len: 1.00 = 0`，0 OOM。
    - **性能对照**：冷 Prefill（`8×80K` / `8K×64` 两阶段 TTFT & tok/s）、混跑活跃 Decode 保护（`C1/C8/C32/C64` TPOT）、KV 池容量（`tok/rank`）及 Coding Agent 回放（`curl http://127.0.0.1:8000/router_stats` 看 `sticky_hit_rate_pct`）。
-   - **双机 PD 分离与超长 KV 演进**：后续扩展双机 RDMA `8P + 8D` 时，`8P` Prefill 节点可设 `MOE_RUNNER_BACKEND=flashinfer_mxfp4` 吃满大 M Prefill（+20% / TTFT -11~19%），`8D` Decode 节点锁死 **`perf/rtx6000d-v41-prod`**（`humming + Indexer + FP8 wo_a`）；若高并发长上下文超单机 `7.38M tok/rank` FP8 KV 上限，再评估升级 FlashInfer ≥ `0.7.6` 接入 `V41_FP4` 混合 KV。
+   - **双机 PD 分离与超长 KV 演进**：双机 RDMA `8P + 8D` 部署已拆分为独立分支 **`perf/rtx6000d-v41-rdma`**（叠于 `perf/rtx6000d-v41-prod` 之上），详见 [HANDOFF_PD_RDMA.md](HANDOFF_PD_RDMA.md)（含 `CP8` Indexer 兼容修复、`ib_map.json` NUMA 巡检、`launch_pd_prefill.sh` / `launch_pd_decode.sh` / `launch_pd_router.sh` 及 `sgl-router 1.0` 对齐）；若后续高并发长上下文超单机 `7.38M tok/rank` FP8 KV 上限，再评估升级 FlashInfer ≥ `0.7.6` 接入 `V41_FP4` 混合 KV。
 
 ---
 
