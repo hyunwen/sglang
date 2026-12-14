@@ -1139,6 +1139,12 @@ class Envs:
     SGLANG_SM120_MXFP8_CUTLASS_MIN_M = EnvInt(768)
     # Use bitwise-exact Triton kernel for DeepSeek-V4.1 mHC post when T > 384 on CUDA.
     SGLANG_OPT_MHC_POST_TRITON = EnvBool(True)
+    # Native RTX 6000D (SM120) DeepSeek-V4.1 prod optimizations (losslessly gated).
+    SGLANG_SM120_FUSED_INDEXER = EnvBool(True)
+    SGLANG_SM120_FUSED_INDEXER_PREFILL = EnvBool(True)
+    SGLANG_SM120_FUSED_INDEXER_DECODE = EnvBool(True)
+    SGLANG_DSV41_WO_A_TRITON = EnvBool(True)
+    SGLANG_DSV41_WO_A_TRITON_MAX_T = EnvInt(96)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated

@@ -18,6 +18,8 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 
 from .scoring import (
     DeepGEMMPrefillData,
@@ -120,6 +122,20 @@ class DenseBlocksBackend:
         self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):
+        if (
+            envs.SGLANG_SM120_FUSED_INDEXER.get()
+            and envs.SGLANG_SM120_FUSED_INDEXER_DECODE.get()
+            and get_platform().is_sm120
+        ):
+            from sglang.kernels.ops.attention.dsv4.sm120_dsa_indexer import (
+                try_sm120_dense_publish_decode,
+            )
+
+            handled, published = try_sm120_dense_publish_decode(
+                self, inputs, BlockIds
+            )
+            if handled:
+                return published
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -153,6 +169,17 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if (
+            envs.SGLANG_SM120_FUSED_INDEXER.get()
+            and envs.SGLANG_SM120_FUSED_INDEXER_DECODE.get()
+            and get_platform().is_sm120
+        ):
+            from sglang.kernels.ops.attention.dsv4.sm120_dsa_indexer import (
+                try_sm120_dense_consume_decode,
+            )
+
+            if try_sm120_dense_consume_decode(self, inputs, published):
+                return
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,

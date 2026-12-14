@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import re
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -524,6 +525,7 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    wo_a_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -595,6 +597,14 @@ def _apply_wo_a_bf16_matmul(
     # the 16-row decode kernels also serve V4.1's target-verify rows
     if (is_decode or is_target_verify) and hip_fast_path:
         y = _hip.wo_a_fp8_grid_matmul(o, wo_a, fp8_grid, emit_fp8=emit_fp8)
+        if y is not None:
+            return y
+    if _is_cuda and envs.SGLANG_DSV41_WO_A_TRITON.get():
+        from sglang.kernels.ops.gemm.dsv4_wo_a_triton import (
+            try_wo_a_triton_matmul,
+        )
+
+        y = try_wo_a_triton_matmul(o, wo_a, wo_a_scale=wo_a_scale)
         if y is not None:
             return y
     if (
@@ -3169,6 +3179,7 @@ class MQALayer(MqaAttentionBase):
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
+                            wo_a_scale=getattr(self.wo_a, "triton_fp8_scale", None),
                         )
                 else:
                     o = _apply_gguf_grouped_wo_a(
@@ -5515,11 +5526,20 @@ class DeepseekV4ForCausalLM(
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
 
+        captured_wo_a_scales: Optional[dict[str, torch.Tensor]] = (
+            {}
+            if (not is_nextn and envs.SGLANG_DSV41_WO_A_TRITON.get())
+            else None
+        )
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
         if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
-            weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
+            weights = _prepare_deepseek_v4_weights(
+                weights,
+                self.quant_config,
+                captured_wo_a_scales=captured_wo_a_scales,
+            )
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
 
@@ -5886,10 +5906,66 @@ class DeepseekV4ForCausalLM(
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         if not is_nextn:
+            self._maybe_convert_wo_a_to_triton_fp8(captured_wo_a_scales)
             for i, layer in enumerate(self.model.layers):
                 if getattr(layer, "engram", None) is not None:
                     layer.engram.embed.finish_load(label=f"layer {i}")
             self._prewarm_mhc_kernels()
+
+    def _maybe_convert_wo_a_to_triton_fp8(
+        self, captured_scales: Optional[dict[str, torch.Tensor]]
+    ) -> None:
+        if not captured_scales or not envs.SGLANG_DSV41_WO_A_TRITON.get():
+            return
+        scales_by_layer: dict[int, torch.Tensor] = {}
+        for name, scale in captured_scales.items():
+            m = re.search(
+                r"(?:^|\.)layers\.(\d+)\.(?:self_attn|attn)\.wo_a\.scale$", name
+            )
+            if m is not None:
+                scales_by_layer[int(m.group(1))] = scale
+        if not scales_by_layer:
+            return
+        done = 0
+        with torch.no_grad():
+            for layer_id in range(self.model.start_layer, self.model.end_layer):
+                raw_scale = scales_by_layer.get(layer_id)
+                if raw_scale is None:
+                    continue
+                layer = self.model.layers[layer_id]
+                attn = getattr(layer, "self_attn", None)
+                wo_a = getattr(attn, "wo_a", None)
+                w_param = getattr(wo_a, "weight", None)
+                if (
+                    attn is None
+                    or wo_a is None
+                    or w_param is None
+                    or not w_param.is_cuda
+                    or getattr(attn, "use_mega_attention", False)
+                ):
+                    continue
+                converted = _try_requantize_wo_a_fp8(
+                    w_param,
+                    raw_scale,
+                    attn.n_local_groups,
+                    attn.o_lora_rank,
+                    tp_rank=getattr(attn, "attn_tp_rank", 0),
+                    tp_size=getattr(attn, "attn_tp_size", 1),
+                )
+                if converted is None:
+                    continue
+                fp8_w, s_f32 = converted
+                wo_a.weight = nn.Parameter(fp8_w, requires_grad=False)
+                wo_a.register_buffer("triton_fp8_scale", s_f32, persistent=False)
+                if hasattr(attn, "use_fused_wo_a"):
+                    attn.use_fused_wo_a = False
+                done += 1
+        if done > 0:
+            torch.cuda.empty_cache()
+            logger.info(
+                "Retained checkpoint FP8 wo_a weights with Triton scales on %d layers",
+                done,
+            )
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
@@ -5946,8 +6022,84 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def _slice_wo_a_scale_for_tp(
+    raw_scale: torch.Tensor,
+    local_rows: int,
+    cols: int,
+    tp_rank: int,
+    tp_size: int,
+) -> Optional[torch.Tensor]:
+    if raw_scale.dim() != 2 or cols % raw_scale.shape[1] != 0:
+        return None
+    bk = cols // raw_scale.shape[1]
+    if (
+        tp_size > 1
+        and raw_scale.shape[0] * bk == local_rows * tp_size
+        and raw_scale.shape[0] % tp_size == 0
+    ):
+        chunk = raw_scale.shape[0] // tp_size
+        return raw_scale[tp_rank * chunk : (tp_rank + 1) * chunk]
+    if local_rows % raw_scale.shape[0] == 0:
+        return raw_scale
+    return None
+
+
+def _try_requantize_wo_a_fp8(
+    w_param: torch.Tensor,
+    raw_scale: torch.Tensor,
+    groups: int,
+    rank: int,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    if w_param.dim() != 2 or w_param.dtype != torch.bfloat16:
+        return None
+    rows, cols = w_param.shape
+    if rows != groups * rank or (groups, rank, cols) == (2, 1024, 4096):
+        return None
+    if rank % 32 != 0 or cols % 128 != 0:
+        return None
+    allowed_scale_dtypes = tuple(
+        dt
+        for dt in (getattr(torch, "float8_e8m0fnu", None), torch.float32)
+        if dt is not None
+    )
+    if raw_scale.dtype not in allowed_scale_dtypes:
+        return None
+    scale_local = _slice_wo_a_scale_for_tp(raw_scale, rows, cols, tp_rank, tp_size)
+    if scale_local is None:
+        return None
+    bn = rows // scale_local.shape[0]
+    bk = cols // scale_local.shape[1]
+    if rank % bn != 0 or 128 % bk != 0:
+        return None
+    s_f32 = scale_local.to(device=w_param.device, dtype=torch.float32).contiguous()
+    w_data = w_param.detach()
+    w_blocks = w_data.to(torch.float32).view(s_f32.shape[0], bn, s_f32.shape[1], bk)
+    q = (w_blocks / s_f32[:, None, :, None]).to(torch.float8_e4m3fn)
+    rec_f32 = (q.to(torch.float32) * s_f32[:, None, :, None]).reshape(rows, cols)
+    if not torch.equal(rec_f32.to(w_data.dtype), w_data):
+        return None
+    gen = torch.Generator(device=w_data.device)
+    gen.manual_seed(0)
+    x = torch.randn(
+        (2, groups, cols), generator=gen, device=w_data.device, dtype=w_data.dtype
+    )
+    ref = torch.einsum(
+        "tgd,grd->tgr", x.float(), w_data.view(groups, rank, cols).float()
+    )
+    got = torch.einsum(
+        "tgd,grd->tgr", x.float(), rec_f32.view(groups, rank, cols)
+    )
+    rel = (got - ref).abs().max() / ref.abs().max().clamp(min=1e-6)
+    if rel > 1e-3:
+        return None
+    return q.reshape(rows, cols).contiguous(), s_f32
+
+
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    captured_wo_a_scales: Optional[dict[str, torch.Tensor]] = None,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending: dict[str, dict[str, torch.Tensor]] = {}
     saw_wo_a_scale = False
@@ -5967,6 +6119,8 @@ def _dequant_fp8_wo_a_streaming(
             continue
 
         if name.endswith(".wo_a.scale"):
+            if captured_wo_a_scales is not None:
+                captured_wo_a_scales[name] = tensor.detach().cpu().clone()
             saw_wo_a_scale = True
             prefix = name[: -len(".scale")]
             bucket = pending.setdefault(prefix, {})
@@ -6013,6 +6167,7 @@ def _dequant_fp8_wo_a(
 def _prepare_deepseek_v4_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
+    captured_wo_a_scales: Optional[dict[str, torch.Tensor]] = None,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     """Keep Expert Pack GGUF weights on the streaming load path."""
 
@@ -6021,7 +6176,9 @@ def _prepare_deepseek_v4_weights(
         return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)
-    return _dequant_fp8_wo_a_streaming(weights)
+    return _dequant_fp8_wo_a_streaming(
+        weights, captured_wo_a_scales=captured_wo_a_scales
+    )
 
 
 def _rename_quark_fp8_block_scales(
