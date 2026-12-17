@@ -18,6 +18,9 @@ set -euo pipefail
 #                    lossless Humming + SM120 fused MXFP4 DSA indexer + FP8 wo_a)
 #   STAGE=b12x     : Opt-in SM120/SM121 b12x W4A8_MX MoE (288->320 N=64 repacked
 #                    vs Humming 384; same lossless/prod attention & S1a OFF toggles)
+#   STAGE=fp4kv    : Full 3-branch SM120 stack (perf/rtx6000d-v41-fp4-kv:
+#                    b12x W4A8_MX MoE + V41_FP4 288 B/tok c1/c2 compressed KV;
+#                    set MOE_RUNNER_BACKEND=humming STAGE=fp4kv to isolate FP4 KV)
 #   STAGE=stage2a  : Optional S1a Decode FP8 dp_gather (perf/rtx6000d-v41-s1a;
 #                    decoupled from prefill FP8 gatherv crash, default OFF)
 #
@@ -41,10 +44,11 @@ MEM_FRACTION="${MEM_FRACTION:-0.85}"
 # without cutlass_fused_moe's ~3.84 GiB dynamic workspace, holding 0.85 (6.95M+ KV)
 # and winning Decode c<=8. Switch MOE_RUNNER_BACKEND=flashinfer_mxfp4 for future
 # Prefill-only 8P PD nodes (+20% Prefill / -11~19% cold TTFT via 288->384 patch).
-# STAGE=b12x opts into --moe-runner-backend b12x: pads V4.1 TP8 intermediate
-# 288 -> 320 (n % 128 == 64 -> in-place b12x n64_repack w4a8_mx, saving 16.7%
-# padded MoE weight width vs Humming 384 while sharing a grow-only scratch buffer).
-if [[ "${STAGE}" == "b12x" ]]; then
+# STAGE=b12x / STAGE=fp4kv opt into --moe-runner-backend b12x: pads V4.1 TP8
+# intermediate 288 -> 320 (n % 128 == 64 -> in-place b12x n64_repack w4a8_mx,
+# saving 16.7% padded MoE weight width vs Humming 384). Pass
+# MOE_RUNNER_BACKEND=humming STAGE=fp4kv to isolate V41_FP4 KV against STAGE=prod.
+if [[ "${STAGE}" == "b12x" || "${STAGE}" == "fp4kv" ]]; then
   MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-b12x}"
 else
   MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-humming}"
@@ -102,7 +106,8 @@ if [[ "${STAGE}" == "stage0" ]]; then
   export SGLANG_OPT_MHC_POST_TRITON=0
   export SGLANG_ENABLE_DP_GATHER_FP8=0
   export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
-  echo "[launch] Stage 0 BASELINE mode: config fixes only (Stage 1/2A toggles disabled)"
+  export SGLANG_DSV4_COMPRESSED_KV_LAYOUT=auto
+  echo "[launch] Stage 0 BASELINE mode: config fixes only (Stage 1/2A/FP4KV toggles disabled)"
 else
   export SGLANG_DP_FAST_COLLECTIVE="${SGLANG_DP_FAST_COLLECTIVE:-1}"
   export SGLANG_DP_IDLE_INTERVAL_RESET="${SGLANG_DP_IDLE_INTERVAL_RESET:-1}"
@@ -114,6 +119,13 @@ else
   export SGLANG_SET_CPU_AFFINITY="${SGLANG_SET_CPU_AFFINITY:-1}"
   export SGLANG_OPT_SM120_DIRECT_SWA_KV="${SGLANG_OPT_SM120_DIRECT_SWA_KV:-1}"
   export SGLANG_OPT_SM120_SPARSE_PREFILL="${SGLANG_OPT_SM120_SPARSE_PREFILL:-0}" # Default OFF for safe A/B comparison vs FlashInfer
+
+  # SM120 Branch 3 Compressed KV Layout (default lossless auto; STAGE=fp4kv -> V41_FP4 on c1/c2)
+  if [[ "${STAGE}" == "fp4kv" ]]; then
+    export SGLANG_DSV4_COMPRESSED_KV_LAYOUT="${SGLANG_DSV4_COMPRESSED_KV_LAYOUT:-fp4}"
+  else
+    export SGLANG_DSV4_COMPRESSED_KV_LAYOUT="${SGLANG_DSV4_COMPRESSED_KV_LAYOUT:-auto}"
+  fi
 
   if [[ "${STAGE}" == "stage2a" ]]; then
     # Decode-only S1a; keep prefill SGLANG_ENABLE_DP_GATHER_FP8=0 (multi-rank OOB crash upstream).
@@ -128,6 +140,10 @@ else
     export SGLANG_ENABLE_DP_GATHER_FP8=0
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
     echo "[launch] B12X mode: opt-in b12x W4A8_MX MoE (288->320 N64-repacked vs Humming 384; S1a OFF)"
+  elif [[ "${STAGE}" == "fp4kv" ]]; then
+    export SGLANG_ENABLE_DP_GATHER_FP8=0
+    export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
+    echo "[launch] FP4KV mode: V41_FP4 c1/c2 compressed KV (288 B/tok; layout=${SGLANG_DSV4_COMPRESSED_KV_LAYOUT}) + MoE=${MOE_RUNNER_BACKEND} (S1a OFF)"
   else
     export SGLANG_ENABLE_DP_GATHER_FP8=0
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
