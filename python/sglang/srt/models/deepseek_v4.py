@@ -2241,7 +2241,7 @@ class MQALayer(MqaAttentionBase):
             token_to_kv_pool = get_token_to_kv_pool()
             swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)
             swa_cache = token_to_kv_pool.get_swa_raw_buffer(self.layer_id)
-            swa_page_size = token_to_kv_pool.swa_page_size
+            swa_page_size = token_to_kv_pool.get_swa_key_page_size()
 
             q = fused_qk_norm_rope_swa_store(
                 q=q,
@@ -2434,7 +2434,7 @@ class MQALayer(MqaAttentionBase):
                 swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)
                 swa_cache = token_to_kv_pool.get_swa_raw_buffer(self.layer_id)
                 swa_page_size, bf16_store = (
-                    token_to_kv_pool.swa_page_size,
+                    token_to_kv_pool.get_swa_key_page_size(),
                     False,
                 )
                 if use_cp:

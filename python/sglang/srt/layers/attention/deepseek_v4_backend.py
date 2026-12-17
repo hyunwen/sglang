@@ -3094,7 +3094,7 @@ class DeepseekV4AttnBackend(
             not self.trtllm_attn
             and forward_batch.forward_mode.is_extend_without_speculative()
             and (not cp_active or cp_sparse_prefill)
-            and not get_platform().is_sm120
+            and (not get_platform().is_sm120 or envs.SGLANG_OPT_SM120_SPARSE_PREFILL.get())
             and self.forward_metadata.late_layer_tail is None
             and (
                 cp_sparse_prefill
@@ -4503,24 +4503,28 @@ class DeepseekV4AttnBackend(
                 self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
                 and not use_mega_paged
             ):
+                real_heads = layer.tp_q_head_num
+                q_prefill = q[..., :real_heads, :].contiguous() if q.shape[-2] > real_heads else q
+                attn_sink_prefill = attn_sink[:real_heads] if attn_sink is not None and attn_sink.shape[0] > real_heads else attn_sink
+
                 if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
                     return self._forward_prefill_sparse_q8kv8(
-                        q=q,
+                        q=q_prefill,
                         layer_id=layer_id,
                         compress_ratio=compress_ratio,
                         forward_batch=forward_batch,
                         token_to_kv_pool=token_to_kv_pool,
                         core_attn_metadata=core_attn_metadata,
-                        attn_sink=attn_sink,
+                        attn_sink=attn_sink_prefill,
                     )
                 return self._forward_prefill_sparse(
-                    q=q,
+                    q=q_prefill,
                     layer_id=layer_id,
                     compress_ratio=compress_ratio,
                     forward_batch=forward_batch,
                     token_to_kv_pool=token_to_kv_pool,
                     core_attn_metadata=core_attn_metadata,
-                    attn_sink=attn_sink,
+                    attn_sink=attn_sink_prefill,
                     cos_sin_cache=cos_sin_cache,
                     use_cutedsl_h16=_use_dsv4_cutedsl_h16_forward(
                         self.dsv4_prefill_backend, forward_batch
@@ -4751,6 +4755,19 @@ class DeepseekV4AttnBackend(
                 indices=combined_indices.unsqueeze(1),
                 positions=core_attn_metadata.positions[: q_flat.shape[0]],
                 cos_sin_cache=cos_sin_cache,
+                attn_sink=attn_sink,
+                topk_length=combined_lens,
+            )
+
+        if get_platform().is_sm120:
+            from sglang.kernels.ops.attention.dsv4.triton_sparse_mla_prefill import (
+                sparse_mla_prefill_dsv4,
+            )
+            return sparse_mla_prefill_dsv4(
+                q=q_flat,
+                kv=kv.squeeze(1),
+                indices=combined_indices,
+                sm_scale=self.softmax_scale,
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
             )
