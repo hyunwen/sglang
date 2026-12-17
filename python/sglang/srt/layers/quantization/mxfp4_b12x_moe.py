@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 # MXFP4 group/block size (E8M0 scale per 32 fp4 weights).
 _GROUP_SIZE = 32
+# b12x W4A8_MX requires hidden_size divisible by 256 (execution.py:917).
+_HIDDEN_ALIGNMENT = 256
 # b12x W4A8 MXFP4 supports 64-element intermediate alignment (n % 128 == 64
 # triggers in-place n64_repack, e.g. TP8 288 -> 320 vs Humming/CUTLASS 384).
 _ALIGNMENT = 64
@@ -139,10 +141,10 @@ class Mxfp4B12xMoEMethod:
         params_dtype,
         **extra_weight_attrs,
     ):
-        if hidden_size % _ALIGNMENT != 0:
+        if hidden_size % _HIDDEN_ALIGNMENT != 0:
             raise ValueError(
                 "Mxfp4B12xMoEMethod requires hidden_size to be a multiple of "
-                f"{_ALIGNMENT} (got hidden={hidden_size})."
+                f"{_HIDDEN_ALIGNMENT} for b12x w4a8_mx (got hidden={hidden_size})."
             )
         if intermediate_size_per_partition % _GROUP_SIZE != 0:
             raise ValueError(

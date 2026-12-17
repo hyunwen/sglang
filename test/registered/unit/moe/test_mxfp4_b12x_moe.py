@@ -425,7 +425,7 @@ class TestMxfp4B12xMoe(unittest.TestCase):
 
     def test_pad_intermediate_size_to_64_and_swiglu_identity(self):
         torch.manual_seed(42)
-        E, K, N = 2, 128, 288
+        E, K, N = 2, 256, 288
 
         orig_w13 = torch.randint(0, 256, (E, 2 * N, K // 2), dtype=torch.uint8)
         orig_w13_s = torch.randint(124, 131, (E, 2 * N, K // 32), dtype=torch.uint8)
@@ -535,13 +535,15 @@ class TestMxfp4B12xMoe(unittest.TestCase):
             self.assertTrue(method.fuse_routed_scaling_factor_in_topk)
             self.assertTrue(method.load_up_proj_weight_first)
 
-            # create_weights alignment validation
+            # create_weights alignment validation (hidden_size % 256 == 0, intermediate % 32 == 0)
             dummy_layer = Module()
             with self.assertRaises(ValueError):
-                method.create_weights(dummy_layer, 2, 100, 288, torch.bfloat16)
+                method.create_weights(dummy_layer, 2, 128, 288, torch.bfloat16)
             with self.assertRaises(ValueError):
-                method.create_weights(dummy_layer, 2, 128, 300, torch.bfloat16)
-            method.create_weights(dummy_layer, 2, 128, 288, torch.bfloat16)
+                method.create_weights(dummy_layer, 2, 192, 288, torch.bfloat16)
+            with self.assertRaises(ValueError):
+                method.create_weights(dummy_layer, 2, 256, 300, torch.bfloat16)
+            method.create_weights(dummy_layer, 2, 256, 288, torch.bfloat16)
             fp8_stub.create_weights.assert_called_once()
             self.assertEqual(
                 fp8_stub.create_weights.call_args.kwargs["fp4_scale_dtype"],
@@ -549,7 +551,7 @@ class TestMxfp4B12xMoe(unittest.TestCase):
             )
 
             dummy_layer.w13_weight = Parameter(
-                torch.zeros((2, 576, 64), dtype=torch.uint8), requires_grad=False
+                torch.zeros((2, 576, 128), dtype=torch.uint8), requires_grad=False
             )
 
             # Reject non-SiLU, non-gated, Bailing post-SiLU gemm1_clamp_limit, alpha, beta, router_on_input
@@ -740,7 +742,7 @@ class TestMxfp4B12xMoe(unittest.TestCase):
             with_compact_launches=True,
             add_one_on_run=True,
         )
-        E, K, N = 2, 128, 288
+        E, K, N = 2, 256, 288
 
         layer = Module()
         # Simulate Fp8MoEMethod.process_weights_after_loading converting fp4 bytes to int8
@@ -992,7 +994,7 @@ class TestMxfp4B12xMoe(unittest.TestCase):
         #    (d) eager prefill (m=256) -> grows shared buffer without aliasing captured scratch
         fused_fn = self.env.fused_funcs[("none", "b12x")]
         std_mod = sys.modules["sglang.srt.layers.moe.token_dispatcher.standard"]
-        E, K, N = 2, 128, 320
+        E, K, N = 2, 256, 320
         weight_plan = _FakeWeightPlan(
             quant_modes="w4a8_mx",
             source_format="fp4_e8m0_k32",
