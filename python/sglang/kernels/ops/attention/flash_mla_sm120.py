@@ -22,6 +22,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
+    _apply_attn_sink,
+    _merge_partial_attn,
+    _run_triton_sparse_v41_fp4,
+    flash_mla_sparse_decode_triton,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 
@@ -48,15 +54,35 @@ _NUM_TILES = _NOPE_DIM // _TILE_SIZE  # 7
 _SCALE_STRIDE = _NUM_TILES + 1  # 8 (7 scales + 1 pad)
 _D = _NOPE_DIM + _ROPE_DIM  # 512
 
+# Page layout constants for DSv4.1 FP4 compressed KV cache (`KVLayout.V41_FP4`):
+#   data: 256 packed E2M1 bytes per token (512 values, low nibble = even dim)
+#   scale: 32 float8_e4m3fn bytes per token (1 scale per 16 dims)
+#   bytes_per_token = 256 + 32 = 288
+#   page_bytes = ceil_div(page_size * 288, 256) * 256
+_V41_FP4_DATA_BYTES = 256
+_V41_FP4_SCALE_BYTES = 32
+_V41_FP4_BPT = _V41_FP4_DATA_BYTES + _V41_FP4_SCALE_BYTES  # 288
+_V41_FP4_GROUP_SIZE = 16
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _is_v41_fp4_cache(extra_k_cache: Optional[torch.Tensor]) -> bool:
+    """Return whether `extra_k_cache` uses the 288 B/tok `KVLayout.V41_FP4` layout."""
+    return extra_k_cache is not None and extra_k_cache.shape[-1] == _V41_FP4_BPT
+
 
 def _gather_and_dequant(k_cache, indices, page_size):
     """Gather KV entries from the paged buffer using correct page-internal addressing.
 
+    Supports both:
+    - `KVLayout.V4` (`bytes_per_token == 584`: 448 FP8 nope + 64 BF16 rope + 7 UE8M0 scales)
+    - `KVLayout.V41_FP4` (`bytes_per_token == 288`: 256 packed E2M1 bytes + 32 E4M3 scales)
+
     Args:
-        k_cache: (num_pages, page_size, 1, bytes_per_token) float8_e4m3fn
-                 Non-contiguous view of the raw page buffer.
+        k_cache: (num_pages, page_size, 1, bytes_per_token) float8_e4m3fn/uint8
+                 Non-contiguous view of the raw page buffer (`stride(0) == page_bytes`).
         indices: (...) int32/int64, token-level indices. -1 = invalid.
-        page_size: tokens per page (256)
+        page_size: tokens per page (e.g. 256 for c1/SWA, 128 for c2, 64 in tests)
 
     Returns:
         kv: (..., _D) bfloat16, dequantized KV vectors
@@ -65,8 +91,10 @@ def _gather_and_dequant(k_cache, indices, page_size):
     flat_idx = indices.reshape(-1)  # (N,)
     N = flat_idx.shape[0]
     device = k_cache.device
+    if N == 0:
+        return torch.empty((*idx_shape, _D), dtype=torch.bfloat16, device=device)
 
-    # Page-level addressing
+    bpt = k_cache.shape[-1]
     page_bytes = k_cache.stride(0)  # actual byte stride between pages
     pages = flat_idx // page_size
     offsets = flat_idx % page_size
@@ -75,19 +103,50 @@ def _gather_and_dequant(k_cache, indices, page_size):
     safe_pages = pages.clamp(min=0)
     safe_offsets = offsets.clamp(min=0)
 
-    # Access raw buffer as uint8 — use as_strided to get full page view
+    # Access raw buffer as uint8 — span `page_size * bpt` addressable bytes per page
     num_pages = k_cache.shape[0]
     raw_pages = k_cache.as_strided(
-        (num_pages, page_bytes),
+        (num_pages, page_size * bpt),
         (page_bytes, 1),
-    ).view(torch.uint8)  # (num_pages, page_bytes) uint8
-    # Note: float8_e4m3fn and uint8 are both 1 byte, view is safe
+    ).view(torch.uint8)
 
-    # Compute byte offsets within each page
-    # NOPE: page[safe_page, safe_offset * 576 + 0:448]
-    # ROPE: page[safe_page, safe_offset * 576 + 448:576]
-    # SCALES: page[safe_page, page_size * 576 + safe_offset * 8 + 0:7]
+    if bpt == _V41_FP4_BPT:
+        # V41_FP4 layout:
+        #   DATA:   page[safe_page, safe_offset * 256 + 0:256] (packed E2M1 nibbles)
+        #   SCALES: page[safe_page, page_size * 256 + safe_offset * 32 + 0:32] (E4M3)
+        data_base = safe_offsets * _V41_FP4_DATA_BYTES  # (N,)
+        data_offsets = data_base.unsqueeze(-1) + torch.arange(
+            _V41_FP4_DATA_BYTES, device=device, dtype=torch.long
+        )  # (N, 256)
 
+        scale_section_offset = page_size * _V41_FP4_DATA_BYTES
+        scale_base = scale_section_offset + safe_offsets * _V41_FP4_SCALE_BYTES  # (N,)
+        scale_offsets = scale_base.unsqueeze(-1) + torch.arange(
+            _V41_FP4_SCALE_BYTES, device=device, dtype=torch.long
+        )  # (N, 32)
+
+        page_idx_data = safe_pages.unsqueeze(-1).expand_as(data_offsets)
+        packed = raw_pages[page_idx_data, data_offsets]  # (N, 256) uint8
+
+        page_idx_scale = safe_pages.unsqueeze(-1).expand_as(scale_offsets)
+        scale_bytes = raw_pages[page_idx_scale, scale_offsets]  # (N, 32) uint8
+
+        codes = torch.empty((N, _D), dtype=torch.uint8, device=device)
+        codes[:, 0::2] = packed & 0xF
+        codes[:, 1::2] = packed >> 4
+        mags = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=device)
+        val = mags[(codes & 7).long()]
+        signed_vals = torch.where((codes & 8) != 0, -val, val).view(
+            N, _V41_FP4_SCALE_BYTES, _V41_FP4_GROUP_SIZE
+        )
+        scales_f32 = scale_bytes.view(torch.float8_e4m3fn).float().unsqueeze(-1)
+        result = (signed_vals * scales_f32).view(N, _D).to(torch.bfloat16)
+        return result.reshape(*idx_shape, _D)
+
+    # V4 layout (584 B/tok):
+    #   NOPE:   page[safe_page, safe_offset * 576 + 0:448]
+    #   ROPE:   page[safe_page, safe_offset * 576 + 448:576]
+    #   SCALES: page[safe_page, page_size * 576 + safe_offset * 8 + 0:7]
     nope_base = safe_offsets * _NOPE_ROPE_STRIDE  # (N,)
     nope_offsets = nope_base.unsqueeze(-1) + torch.arange(
         _NOPE_DIM, device=device, dtype=torch.long
@@ -98,14 +157,13 @@ def _gather_and_dequant(k_cache, indices, page_size):
         _ROPE_DIM * 2, device=device, dtype=torch.long
     )  # (N, 128)
 
-    scale_section_offset = page_size * _NOPE_ROPE_STRIDE  # 147456
+    scale_section_offset = page_size * _NOPE_ROPE_STRIDE
     scale_base = scale_section_offset + safe_offsets * _SCALE_STRIDE  # (N,)
     scale_offsets = scale_base.unsqueeze(-1) + torch.arange(
         _NUM_TILES, device=device, dtype=torch.long
     )  # (N, 7)
 
     # Gather bytes per page — use advanced indexing
-    # raw_pages[safe_pages, nope_offsets] → (N, 448)
     page_idx_nope = safe_pages.unsqueeze(-1).expand_as(nope_offsets)
     nope_bytes = raw_pages[page_idx_nope, nope_offsets]  # (N, 448) uint8
 
@@ -118,14 +176,23 @@ def _gather_and_dequant(k_cache, indices, page_size):
     # Reinterpret dtypes
     nope_fp8 = nope_bytes.view(torch.float8_e4m3fn)  # (N, 448)
     rope_bf16 = rope_bytes.contiguous().view(torch.bfloat16)  # (N, 64)
-    scale_e8m0 = scale_bytes.view(torch.float8_e8m0fnu)  # (N, 7)
+    if hasattr(torch, "float8_e8m0fnu"):
+        scale_e8m0_f32 = scale_bytes.view(torch.float8_e8m0fnu).float()
+    else:
+        scale_e8m0_f32 = torch.where(
+            scale_bytes == 255,
+            torch.full(
+                scale_bytes.shape, float("nan"), dtype=torch.float32, device=device
+            ),
+            torch.exp2(scale_bytes.float() - 127.0),
+        )
 
-    # Dequantize: nope_tile * scale_tile → bf16 (vectorized)
+    # Dequantize: nope_tile * scale_tile -> bf16 (vectorized)
     result = torch.empty(N, _D, dtype=torch.bfloat16, device=device)
     result[:, :_NOPE_DIM] = (
         (
             nope_fp8.view(N, _NUM_TILES, _TILE_SIZE).float()
-            * scale_e8m0.view(N, _NUM_TILES, 1).float()
+            * scale_e8m0_f32.view(N, _NUM_TILES, 1)
         )
         .view(N, _NOPE_DIM)
         .to(torch.bfloat16)
@@ -133,6 +200,19 @@ def _gather_and_dequant(k_cache, indices, page_size):
     result[:, _NOPE_DIM:] = rope_bf16
 
     return result.reshape(*idx_shape, _D)
+
+
+def _broadcast_topk_length(
+    topk_length: torch.Tensor, B: int, s_q: int
+) -> torch.Tensor:
+    if topk_length.numel() == B * s_q:
+        return topk_length.reshape(B, s_q, 1)
+    if topk_length.numel() == B:
+        return topk_length.reshape(B, 1, 1)
+    raise ValueError(
+        f"topk_length shape {tuple(topk_length.shape)} incompatible with "
+        f"(B={B}, s_q={s_q})"
+    )
 
 
 def _sm120_sparse_decode_fwd(
@@ -147,16 +227,22 @@ def _sm120_sparse_decode_fwd(
     extra_indices=None,
     extra_topk_length=None,
 ):
+    was_3d = q.ndim == 3
+    if was_3d:
+        q = q.unsqueeze(1)
     B, s_q, H_q, D_qk = q.shape
     num_pages, page_size, H_k, bpt = k_cache.shape
     topk = indices.shape[-1]
+    indices_3d = indices.reshape(B, s_q, topk)
 
-    invalid_mask = indices < 0
-    safe_indices = indices.clamp(min=0)
+    invalid_mask = indices_3d < 0
+    safe_indices = indices_3d.clamp(min=0)
 
     if topk_length is not None:
         topk_range = torch.arange(topk, device=topk_length.device).view(1, 1, topk)
-        invalid_mask = invalid_mask | (topk_range >= topk_length.view(B, 1, 1))
+        invalid_mask = invalid_mask | (
+            topk_range >= _broadcast_topk_length(topk_length, B, s_q)
+        )
 
     # Gather and dequantize using page-aware addressing
     gathered_kv = _gather_and_dequant(k_cache, safe_indices, page_size)
@@ -164,14 +250,15 @@ def _sm120_sparse_decode_fwd(
     if extra_k_cache is not None and extra_indices is not None:
         extra_topk = extra_indices.shape[-1]
         extra_page_size = extra_k_cache.shape[1]
-        extra_invalid = extra_indices < 0
-        extra_safe = extra_indices.clamp(min=0)
+        extra_indices_3d = extra_indices.reshape(B, s_q, extra_topk)
+        extra_invalid = extra_indices_3d < 0
+        extra_safe = extra_indices_3d.clamp(min=0)
         if extra_topk_length is not None:
             extra_range = torch.arange(
                 extra_topk, device=extra_topk_length.device
             ).view(1, 1, extra_topk)
             extra_invalid = extra_invalid | (
-                extra_range >= extra_topk_length.view(B, 1, 1)
+                extra_range >= _broadcast_topk_length(extra_topk_length, B, s_q)
             )
         extra_kv = _gather_and_dequant(extra_k_cache, extra_safe, extra_page_size)
         gathered_kv = torch.cat([gathered_kv, extra_kv], dim=2)
@@ -191,19 +278,22 @@ def _sm120_sparse_decode_fwd(
     lse = torch.logsumexp(scores, dim=-1)
 
     if attn_sink is not None:
-        lse_for_out = torch.logsumexp(
-            torch.stack([lse, attn_sink.view(1, 1, H_q).expand_as(lse)], dim=0), dim=0
+        final_lse = torch.logaddexp(
+            lse, attn_sink.float().view(1, 1, H_q).expand_as(lse)
         )
     else:
-        lse_for_out = lse.clone()
+        final_lse = lse
 
     lonely = lse == float("-inf")
+    lse_for_out = final_lse.clone()
     lse_for_out[lonely] = float("inf")
     weights = torch.exp(scores - lse_for_out.unsqueeze(-1))
     out = torch.einsum("bsht,bstv->bshv", weights, kv_f[..., :head_dim_v])
     out[lonely.unsqueeze(-1).expand_as(out)] = 0.0
 
-    return out.to(torch.bfloat16), lse.permute(0, 2, 1)
+    if was_3d:
+        return out.squeeze(1).to(torch.bfloat16), final_lse.squeeze(1)
+    return out.to(torch.bfloat16), final_lse.permute(0, 2, 1)
 
 
 # SM120 FlashMLA: default FlashInfer (CUTLASS SM120 sparse MLA decode).
@@ -212,6 +302,118 @@ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 
 
 SM120_DECODE_MAX_TOKENS = 64
+
+
+def _normalize_sm120_flashinfer_inputs(
+    q: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: Optional[torch.Tensor],
+    extra_indices: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+):
+    """Normalize 4D `[B, s_q, H, D]` or 3D `[T, H, D]` inputs to flat `T = B * s_q`."""
+    if q.ndim == 4:
+        B, s_q, H, D = q.shape
+        was_4d = True
+    elif q.ndim == 3:
+        B, H, D = q.shape
+        s_q = 1
+        was_4d = False
+    else:
+        raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+    T = B * s_q
+    q2 = q.squeeze(1) if (was_4d and s_q == 1) else q.reshape(T, H, D)
+    q_4d = q if was_4d else q.unsqueeze(1)
+    idx = (
+        indices.squeeze(1)
+        if (indices.ndim == 3 and indices.shape[1] == 1)
+        else indices.reshape(T, -1)
+    )
+
+    def _flat_topk_len(tlen: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if tlen is None:
+            return None
+        if tlen.numel() == T:
+            return tlen if tlen.ndim == 1 else tlen.reshape(T)
+        if s_q > 1 and tlen.numel() == B:
+            return tlen.reshape(B, 1).expand(B, s_q).reshape(T).contiguous()
+        raise ValueError(
+            f"topk_length shape {tuple(tlen.shape)} incompatible with "
+            f"(B={B}, s_q={s_q})"
+        )
+
+    topk_len_flat = _flat_topk_len(topk_length)
+    if extra_indices is not None:
+        extra_idx = (
+            extra_indices.squeeze(1)
+            if (extra_indices.ndim == 3 and extra_indices.shape[1] == 1)
+            else extra_indices.reshape(T, -1)
+        )
+    else:
+        extra_idx = None
+    extra_topk_len_flat = _flat_topk_len(extra_topk_length)
+
+    return (
+        q2,
+        q_4d,
+        idx,
+        topk_len_flat,
+        extra_idx,
+        extra_topk_len_flat,
+        B,
+        s_q,
+        H,
+        D,
+        T,
+        was_4d,
+    )
+
+
+def _merge_flashinfer_swa_with_triton_v41_fp4(
+    *,
+    q_4d: torch.Tensor,
+    out_swa: torch.Tensor,
+    out_lse_base2: torch.Tensor,
+    extra_k_cache: torch.Tensor,
+    extra_indices: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+    attn_sink: Optional[torch.Tensor],
+    head_dim_v: int,
+    softmax_scale: float,
+    B: int,
+    s_q: int,
+    H: int,
+    was_4d: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Merge FlashInfer SWA (base-2 LSE) with Triton V41_FP4 (base-e LSE) and apply sink once."""
+    out_swa_4d = out_swa.reshape(B, s_q, H, head_dim_v)
+    # FlashInfer `_sparse_mla_sm120_paged_attention` writes base-2 LSE (`-inf` on
+    # empty SWA rows); `-inf * log(2) == -inf`.
+    lse_swa_e = (out_lse_base2 * math.log(2.0)).reshape(B, s_q, H)
+
+    if extra_indices is not None:
+        out_extra, lse_extra = _run_triton_sparse_v41_fp4(
+            q_4d,
+            extra_k_cache,
+            extra_indices,
+            extra_topk_length,
+            softmax_scale,
+        )
+        if head_dim_v < out_extra.shape[-1]:
+            out_extra = out_extra[..., :head_dim_v]
+        merged_out, merged_lse = _merge_partial_attn(
+            out_swa_4d, lse_swa_e, out_extra, lse_extra
+        )
+    else:
+        merged_out, merged_lse = out_swa_4d, lse_swa_e
+
+    if attn_sink is not None:
+        merged_out, merged_lse = _apply_attn_sink(merged_out, merged_lse, attn_sink)
+
+    if not was_4d:
+        return merged_out.squeeze(1), merged_lse.squeeze(1)
+    return merged_out, merged_lse.permute(0, 2, 1)
 
 
 def _flash_mla_sm120_prefill(
@@ -228,27 +430,47 @@ def _flash_mla_sm120_prefill(
 ):
     from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
 
-    q2 = q.squeeze(1) if q.ndim == 4 else q
-    num_tokens, num_heads, _ = q2.shape
+    (
+        q2,
+        q_4d,
+        idx,
+        topk_len_flat,
+        extra_idx,
+        extra_topk_len_flat,
+        B,
+        s_q,
+        num_heads,
+        _,
+        num_tokens,
+        was_4d,
+    ) = _normalize_sm120_flashinfer_inputs(
+        q, indices, topk_length, extra_indices, extra_topk_length
+    )
     dev = q2.device
     kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
     src_pbs = k_cache.shape[1] if k_cache.ndim >= 3 else _PBS_SRC
-    idx = indices.squeeze(1) if indices.dim() == 3 else indices
     kv_64 = (
         _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
         if src_pbs != _PBS_DST
         else kv_u8
     )
-    extra_kv_u8 = (
-        extra_k_cache.view(torch.uint8)
-        if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
-        else extra_k_cache
-    )
-    extra_idx = (
-        extra_indices.squeeze(1)
-        if extra_indices is not None and extra_indices.dim() == 3
-        else extra_indices
-    )
+
+    use_hybrid_fp4 = _is_v41_fp4_cache(extra_k_cache)
+    if use_hybrid_fp4:
+        fi_extra_kv = None
+        fi_extra_idx = None
+        fi_extra_topk_len = None
+        fi_attn_sink = None
+    else:
+        fi_extra_kv = (
+            extra_k_cache.view(torch.uint8)
+            if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
+            else extra_k_cache
+        )
+        fi_extra_idx = extra_idx
+        fi_extra_topk_len = extra_topk_len_flat
+        fi_attn_sink = attn_sink
+
     output = q2.new_empty((num_tokens, num_heads, head_dim_v), dtype=torch.bfloat16)
     out_lse = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=dev)
     _sparse_mla_sm120_paged_attention(
@@ -258,15 +480,35 @@ def _flash_mla_sm120_prefill(
         output,
         out_lse,
         softmax_scale,
-        topk_length=topk_length,
-        attn_sink=attn_sink,
-        extra_kv_cache=extra_kv_u8,
-        extra_indices=extra_idx,
-        extra_topk_length=extra_topk_length,
+        d_v=head_dim_v,
+        topk_length=topk_len_flat,
+        attn_sink=fi_attn_sink,
+        extra_kv_cache=fi_extra_kv,
+        extra_indices=fi_extra_idx,
+        extra_topk_length=fi_extra_topk_len,
         mid_out=None,
         mid_lse=None,
     )
-    return (output.unsqueeze(1), None)
+
+    if use_hybrid_fp4:
+        return _merge_flashinfer_swa_with_triton_v41_fp4(
+            q_4d=q_4d,
+            out_swa=output,
+            out_lse_base2=out_lse,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length,
+            attn_sink=attn_sink,
+            head_dim_v=head_dim_v,
+            softmax_scale=softmax_scale,
+            B=B,
+            s_q=s_q,
+            H=num_heads,
+            was_4d=was_4d,
+        )
+
+    out_ret = output.reshape(B, s_q, num_heads, head_dim_v) if was_4d else output
+    return (out_ret, None)
 
 
 @lru_cache(maxsize=1)
@@ -316,7 +558,8 @@ def flash_mla_with_kvcache_sm120(**kwargs):
     extra_topk_length = kwargs.get("extra_topk_length")
 
     if _sm120_default_backend == "flashinfer":
-        if q.shape[0] > SM120_DECODE_MAX_TOKENS:
+        num_q_tokens = q.shape[0] * q.shape[1] if q.ndim == 4 else q.shape[0]
+        if num_q_tokens > SM120_DECODE_MAX_TOKENS:
             return _flash_mla_sm120_prefill(
                 q,
                 k_cache,
@@ -343,10 +586,6 @@ def flash_mla_with_kvcache_sm120(**kwargs):
         )
 
     if _sm120_default_backend == "triton":
-        from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
-            flash_mla_sparse_decode_triton,
-        )
-
         out, lse = flash_mla_sparse_decode_triton(
             q,
             k_cache,
@@ -608,11 +847,23 @@ def _flash_mla_flashinfer(
         _sparse_mla_sm120_paged_attention,
     )
 
-    B, _, H, D = q.shape  # (batch, 1, num_heads, head_dim)
+    (
+        q2,
+        q_4d,
+        idx,
+        topk_len_flat,
+        extra_idx,
+        extra_topk_len_flat,
+        B,
+        s_q,
+        H,
+        D,
+        T,
+        was_4d,
+    ) = _normalize_sm120_flashinfer_inputs(
+        q, indices, topk_length, extra_indices, extra_topk_length
+    )
     dev = q.device
-
-    # Indices: no remapping needed (page-split preserves token addressing).
-    idx = indices.squeeze(1) if indices.dim() == 3 else indices
 
     # --- Page-split: convert pbs=N kv_cache to pbs=64 view ---
     # Only the SWA pages actually referenced by `idx` are copied (the rest of
@@ -625,56 +876,79 @@ def _flash_mla_flashinfer(
         else kv_u8
     )
 
-    extra_kv_u8 = (
-        extra_k_cache.view(torch.uint8)
-        if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
-        else extra_k_cache
-    )
-    extra_kv_64 = extra_kv_u8
+    use_hybrid_fp4 = _is_v41_fp4_cache(extra_k_cache)
+    if use_hybrid_fp4:
+        # FlashInfer SM120 raises ValueError when `extra_fp4=True` with `V4` SWA;
+        # run FlashInfer on SWA only (`attn_sink=None`) and merge with Triton V41_FP4.
+        fi_extra_kv = None
+        fi_extra_idx = None
+        fi_extra_topk_len = None
+        fi_attn_sink = None
+    else:
+        fi_extra_kv = (
+            extra_k_cache.view(torch.uint8)
+            if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
+            else extra_k_cache
+        )
+        fi_extra_idx = extra_idx
+        fi_extra_topk_len = extra_topk_len_flat
+        fi_attn_sink = attn_sink
 
-    extra_idx = (
-        extra_indices.squeeze(1)
-        if extra_indices is not None and extra_indices.dim() == 3
-        else extra_indices
-    )
-
-    output = torch.empty(B, H, head_dim_v, dtype=torch.bfloat16, device=dev)
-    out_lse = torch.empty(B, H, dtype=torch.float32, device=dev)
+    output = torch.empty(T, H, head_dim_v, dtype=torch.bfloat16, device=dev)
+    out_lse = torch.empty(T, H, dtype=torch.float32, device=dev)
 
     # Use split-K for decode-sized batches and paged attention otherwise.
-    if B <= _FI_DECODE_MAX_TOKENS:
+    if T <= _FI_DECODE_MAX_TOKENS:
         topk = idx.shape[-1]
-        extra_topk = extra_idx.shape[-1] if extra_idx is not None else 0
+        extra_topk = fi_extra_idx.shape[-1] if fi_extra_idx is not None else 0
         _BI = 64
         num_splits = (topk + _BI - 1) // _BI + (
             (extra_topk + _BI - 1) // _BI if extra_topk > 0 else 0
         )
         mid_out = torch.empty(
-            B, H, num_splits, head_dim_v, dtype=torch.bfloat16, device=dev
+            T, H, num_splits, head_dim_v, dtype=torch.bfloat16, device=dev
         )
-        mid_lse = torch.empty(B, H, num_splits, dtype=torch.float32, device=dev)
+        mid_lse = torch.empty(T, H, num_splits, dtype=torch.float32, device=dev)
     else:
         mid_out = None
         mid_lse = None
 
     _sparse_mla_sm120_paged_attention(
-        q.squeeze(1) if q.ndim == 4 else q,
+        q2,
         kv_64,
         idx,
         output,
         out_lse,
         softmax_scale,
         d_v=head_dim_v,
-        topk_length=topk_length,
-        attn_sink=attn_sink,
-        extra_kv_cache=extra_kv_64,
-        extra_indices=extra_idx,
-        extra_topk_length=extra_topk_length,
+        topk_length=topk_len_flat,
+        attn_sink=fi_attn_sink,
+        extra_kv_cache=fi_extra_kv,
+        extra_indices=fi_extra_idx,
+        extra_topk_length=fi_extra_topk_len,
         mid_out=mid_out,
         mid_lse=mid_lse,
     )
 
-    return (output.unsqueeze(1), None)
+    if use_hybrid_fp4:
+        return _merge_flashinfer_swa_with_triton_v41_fp4(
+            q_4d=q_4d,
+            out_swa=output,
+            out_lse_base2=out_lse,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length,
+            attn_sink=attn_sink,
+            head_dim_v=head_dim_v,
+            softmax_scale=softmax_scale,
+            B=B,
+            s_q=s_q,
+            H=H,
+            was_4d=was_4d,
+        )
+
+    out_ret = output.reshape(B, s_q, H, head_dim_v) if was_4d else output
+    return (out_ret, None)
 
 
 def _validate_flashinfer_sparse_mla_backend(

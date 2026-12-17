@@ -198,7 +198,13 @@ def resolve_compressed_kv_layout(
         if option == "auto":
             option = None
     if kv_layout is KVLayout.V4:
-        assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
+        assert option in (
+            None,
+            "fp8",
+            "fp4",
+        ), "the V4 main cache only pairs with V4 caches or ratio-1/2 V41_FP4"
+        if option == "fp4" and compress_ratio in (1, 2):
+            return KVLayout.V41_FP4
         return KVLayout.V4
     assert kv_layout.encoding is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
     use_fp4 = option == "fp4" or (option is None and compress_ratio in (1, 2))
@@ -240,7 +246,7 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
             )
         return KVLayout.V41, option
     if mode == "auto" and not is_sm100:
-        return KVLayout.V4, None
+        return KVLayout.V4, None if option == "auto" else option
     assert is_sm100, "the V4.1 KV cache layouts need an SM100 / SM103 GPU"
     return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
 

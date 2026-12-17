@@ -132,9 +132,14 @@ _INTERLEAVED_ENCODING = {
 
 def is_valid_kv_layout_pair(kv: KVLayout, extra_kv: KVLayout) -> bool:
     """The (main, extra) cache pairs the decode kernel accepts: identical layouts,
-    or the fp4 extra cache next to a V4.1 fp8 main cache of the same arrangement."""
-    return extra_kv is kv or (
-        kv.encoding is KVLayout.V41
-        and extra_kv.encoding is KVLayout.V41_FP4
-        and kv.is_interleaved == extra_kv.is_interleaved
+    an fp4 extra cache next to a V4.1 fp8 main cache of the same arrangement, or
+    a V41_FP4 extra cache next to a V4 main cache."""
+    return (
+        extra_kv is kv
+        or (
+            kv.encoding is KVLayout.V41
+            and extra_kv.encoding is KVLayout.V41_FP4
+            and kv.is_interleaved == extra_kv.is_interleaved
+        )
+        or (kv is KVLayout.V4 and extra_kv is KVLayout.V41_FP4)
     )
