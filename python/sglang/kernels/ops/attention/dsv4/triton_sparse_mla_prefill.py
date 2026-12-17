@@ -3,13 +3,9 @@
 """Fused Triton sparse-MLA prefill for DeepSeek-V4.1 (D_QK=512, D_V=512, attn_sink, topk_length) on CUDA.
 """
 
-import logging
 import torch
 import triton
 import triton.language as tl
-from sglang.kernels.arch import current_arch
-
-logger = logging.getLogger(__name__)
 
 _FIT_TILE = {}
 
@@ -33,6 +29,7 @@ def _sparse_mla_prefill_dsv4_kernel(
     D_V: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_SINK: tl.constexpr,
+    IDX64: tl.constexpr,
 ):
     t = tl.program_id(0)
     t64 = t.to(tl.int64)
@@ -49,11 +46,7 @@ def _sparse_mla_prefill_dsv4_kernel(
 
     # Load attn_sink: [H]
     if HAS_SINK:
-        sink = tl.load(sink_ptr + h, mask=hmask, other=0.0)
-    else:
-        sink = tl.zeros([BLOCK_H], tl.float32)
-
-    if HAS_SINK:
+        sink = tl.load(sink_ptr + h, mask=hmask, other=0.0).to(tl.float32)
         m_i = sink
         l_i = tl.full([BLOCK_H], 1.0, tl.float32)
     else:
@@ -77,8 +70,8 @@ def _sparse_mla_prefill_dsv4_kernel(
         kv_main = tl.load(kb + d1[None, :], mask=valid[:, None], other=0.0)
         kv_tail = tl.load(kb + d2[None, :], mask=valid[:, None], other=0.0)
 
-        qk = tl.dot(q_main, tl.trans(kv_main))
-        qk = tl.dot(q_tail, tl.trans(kv_tail), qk) * sm_scale
+        qk = tl.dot(q_main.to(kv_main.dtype), tl.trans(kv_main))
+        qk = tl.dot(q_tail.to(kv_tail.dtype), tl.trans(kv_tail), qk) * sm_scale
         qk = tl.where(valid[None, :], qk, -float("inf"))
 
         m_new = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -151,26 +144,45 @@ def sparse_mla_prefill_dsv4(
     T, orig_h, d_qk = q.shape
     d_v = d_qk
     assert d_qk == 512, "Kernel expects D_QK=512 for DSV4.1"
-    
-    h = orig_h if real_heads is None else real_heads
-    
+
+    h = orig_h if real_heads is None else int(real_heads)
+    assert 1 <= h <= orig_h, f"real_heads={h} out of range for orig_h={orig_h}"
+
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+
     topk = indices.shape[-1]
     kv, indices = kv.contiguous(), indices.contiguous()
     if kv.dtype != torch.bfloat16:
         raise TypeError("sparse_mla_prefill_dsv4 needs a bf16 KV cache")
-        
+
     if out is None:
         out = torch.zeros(T, orig_h, d_v, dtype=torch.bfloat16, device=q.device)
+    else:
+        assert out.shape == (T, orig_h, d_v), f"Expected out shape {(T, orig_h, d_v)}, got {tuple(out.shape)}"
+        assert out.stride(-1) == 1, "out must have contiguous last dimension"
+
+    if T == 0:
+        return out
+
+    if topk_length.stride(0) != 1:
+        topk_length = topk_length.contiguous()
+
+    if attn_sink is not None:
+        assert attn_sink.shape[0] >= h, f"attn_sink len {attn_sink.shape[0]} < h={h}"
+        if attn_sink.stride(0) != 1:
+            attn_sink = attn_sink.contiguous()
+    sink_ptr = attn_sink if attn_sink is not None else q
 
     if int64_indexing is None:
         idx64 = kv.shape[0] > (2**31 - 1 - (d_qk - 1)) // d_qk
     else:
         idx64 = bool(int64_indexing)
-        
+
     # SM120 tuned config: (64, 4, 2)
     bn, warps, stages = (64, 4, 2)
     block_h = max(16, triton.next_power_of_2(h))
-    
+
     for bn_try, ns_try in _tile_candidates(h, q.device, bn, stages):
         try:
             _sparse_mla_prefill_dsv4_kernel[(T,)](
@@ -178,7 +190,7 @@ def sparse_mla_prefill_dsv4(
                 kv,
                 indices,
                 topk_length,
-                attn_sink,
+                sink_ptr,
                 out,
                 sm_scale,
                 topk,
@@ -193,8 +205,8 @@ def sparse_mla_prefill_dsv4(
                 BLOCK_N=bn_try,
                 num_warps=warps,
                 num_stages=ns_try,
-                IDX64=idx64,
                 HAS_SINK=(attn_sink is not None),
+                IDX64=idx64,
             )
         except triton.runtime.errors.OutOfResources:
             continue
