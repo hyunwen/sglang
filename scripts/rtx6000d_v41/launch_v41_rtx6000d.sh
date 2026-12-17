@@ -16,6 +16,8 @@ set -euo pipefail
 #   STAGE=stage1   : Pure lossless Stage 1 (perf/rtx6000d-v41-lossless, Humming MoE)
 #   STAGE=prod     : Recommended 8x6000D Decode/Agent stack (perf/rtx6000d-v41-prod:
 #                    lossless Humming + SM120 fused MXFP4 DSA indexer + FP8 wo_a)
+#   STAGE=b12x     : Opt-in SM120/SM121 b12x W4A8_MX MoE (288->320 N=64 repacked
+#                    vs Humming 384; same lossless/prod attention & S1a OFF toggles)
 #   STAGE=stage2a  : Optional S1a Decode FP8 dp_gather (perf/rtx6000d-v41-s1a;
 #                    decoupled from prefill FP8 gatherv crash, default OFF)
 #
@@ -39,7 +41,14 @@ MEM_FRACTION="${MEM_FRACTION:-0.85}"
 # without cutlass_fused_moe's ~3.84 GiB dynamic workspace, holding 0.85 (6.95M+ KV)
 # and winning Decode c<=8. Switch MOE_RUNNER_BACKEND=flashinfer_mxfp4 for future
 # Prefill-only 8P PD nodes (+20% Prefill / -11~19% cold TTFT via 288->384 patch).
-MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-humming}"
+# STAGE=b12x opts into --moe-runner-backend b12x: pads V4.1 TP8 intermediate
+# 288 -> 320 (n % 128 == 64 -> in-place b12x n64_repack w4a8_mx, saving 16.7%
+# padded MoE weight width vs Humming 384 while sharing a grow-only scratch buffer).
+if [[ "${STAGE}" == "b12x" ]]; then
+  MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-b12x}"
+else
+  MOE_RUNNER_BACKEND="${MOE_RUNNER_BACKEND:-humming}"
+fi
 CHUNK_SIZE="${CHUNK_SIZE:-32768}"
 PROTECT_CHUNK="${PROTECT_CHUNK:-2048}"
 PREFILL_DECODE_INTERVAL="${PREFILL_DECODE_INTERVAL:-20}"
@@ -115,6 +124,10 @@ else
     export SGLANG_ENABLE_DP_GATHER_FP8=0
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
     echo "[launch] PROD mode: Humming MoE + SM120 fused DSA indexer + FP8 wo_a (S1a OFF)"
+  elif [[ "${STAGE}" == "b12x" ]]; then
+    export SGLANG_ENABLE_DP_GATHER_FP8=0
+    export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0
+    echo "[launch] B12X mode: opt-in b12x W4A8_MX MoE (288->320 N64-repacked vs Humming 384; S1a OFF)"
   else
     export SGLANG_ENABLE_DP_GATHER_FP8=0
     export SGLANG_ENABLE_DP_GATHER_FP8_DECODE=0

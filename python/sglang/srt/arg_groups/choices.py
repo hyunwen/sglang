@@ -208,6 +208,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "aiter",
     "marlin",
     "humming",
+    "b12x",
     "experimental_sgl_marlin",
     "lora_cutedsl",
     "lora_triton",

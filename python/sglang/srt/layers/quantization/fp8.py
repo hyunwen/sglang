@@ -477,6 +477,13 @@ class Fp8Config(QuantizationConfig):
 
                 return Mxfp4HummingMoEMethod(fp8_method, prefix=prefix)
 
+            if self.is_fp4_experts and get_moe_runner_backend().is_b12x():
+                from sglang.srt.layers.quantization.mxfp4_b12x_moe import (
+                    Mxfp4B12xMoEMethod,
+                )
+
+                return Mxfp4B12xMoEMethod(fp8_method, prefix=prefix)
+
             if self.is_fp4_experts and get_moe_runner_backend().is_flashinfer_mxfp4():
                 # SM100 uses TRT-LLM; SM90 uses W4A16 and SM120 uses MXFP8xMXFP4.
                 if get_platform().is_sm90 or get_platform().is_sm120:
@@ -3274,9 +3281,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             moe_runner_backend.is_flashinfer_cutlass()
             or moe_runner_backend.is_flashinfer_cutedsl()
+            or moe_runner_backend.is_b12x()
         ):
-            # Neither runner has an fp8 MoE path; they get pinned globally for
-            # NVFP4 experts on sm120, so run this layer's fp8 experts on triton.
+            # None of these runners have an fp8 MoE path; they get pinned globally
+            # for FP4 experts on sm120, so run this layer's fp8 experts on triton.
             moe_runner_backend = MoeRunnerBackend.TRITON
         return moe_runner_backend
 
@@ -3309,6 +3317,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             configured_backend.is_flashinfer_cutlass()
             or configured_backend.is_flashinfer_cutedsl()
+            or configured_backend.is_b12x()
         ):
             logger.info(
                 "Fp8MoEMethod has no %s path; using triton for its fp8 experts.",

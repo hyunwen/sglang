@@ -258,6 +258,9 @@ class _MoeRunnerBackendPredicates:
     def is_humming(self):
         return self.value == MoeRunnerBackend.HUMMING.value
 
+    def is_b12x(self):
+        return self.value == MoeRunnerBackend.B12X.value
+
     def is_aiter(self):
         return self.value == MoeRunnerBackend.AITER.value
 
@@ -283,6 +286,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
+    B12X = "b12x"
     EXPERIMENTAL_SGL_MARLIN = "experimental_sgl_marlin"
     LORA_CUTEDSL = "lora_cutedsl"
     LORA_TRITON = "lora_triton"

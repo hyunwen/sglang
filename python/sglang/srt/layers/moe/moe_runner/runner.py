@@ -135,6 +135,15 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
                 flashinfer_cutlass,
             )
+        elif runner_backend.is_b12x():
+            if lora_enabled:
+                raise NotImplementedError(
+                    "b12x MoE runner does not support LoRA because it requires a fused path."
+                )
+            self.runner_core = None  # b12x only supports fused path
+            # Import b12x here (not at module top, to avoid a circular import) to
+            # register the b12x fused func before the pool lookup.
+            from sglang.srt.layers.moe.moe_runner import b12x  # noqa: F401
         elif runner_backend.is_flashinfer_megamoe():
             if lora_enabled:
                 raise NotImplementedError(
