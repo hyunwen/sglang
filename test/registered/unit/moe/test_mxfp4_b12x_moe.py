@@ -950,6 +950,136 @@ class TestMxfp4B12xMoe(unittest.TestCase):
             )
             self.assertEqual(fake_dyn.bind_log[-1]["scratch"].numel(), 4096)
 
+    def test_cuda_graph_capture_isolates_scratch_from_eager_buffer(self):
+        # 1. Verify _is_stream_capturing checks torch.cuda.device + is_current_stream_capturing
+        self.assertFalse(self.b12x_runner._is_stream_capturing(torch.device("cpu")))
+
+        entered_devices = []
+
+        class _FakeCudaDeviceCtx:
+            def __init__(self, dev):
+                self._dev = dev
+
+            def __enter__(self):
+                entered_devices.append(self._dev)
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        cuda_dev = torch.device("cuda", 0)
+        with (
+            mock.patch.object(torch.cuda, "device", side_effect=_FakeCudaDeviceCtx),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ),
+        ):
+            self.assertTrue(self.b12x_runner._is_stream_capturing(cuda_dev))
+        self.assertEqual(entered_devices, [cuda_dev])
+
+        with (
+            mock.patch.object(torch.cuda, "device", side_effect=_FakeCudaDeviceCtx),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+        ):
+            self.assertFalse(self.b12x_runner._is_stream_capturing(cuda_dev))
+
+        # 2. Simulate full lifecycle:
+        #    (a) cold capture -> must NOT populate get_resources().buffers
+        #    (b) eager warmup (m=8) -> allocates buffers["b12x_moe_scratch:cpu"]
+        #    (c) stream capture (m=8) -> must NOT bind or overwrite shared eager buffer
+        #    (d) eager prefill (m=256) -> grows shared buffer without aliasing captured scratch
+        fused_fn = self.env.fused_funcs[("none", "b12x")]
+        std_mod = sys.modules["sglang.srt.layers.moe.token_dispatcher.standard"]
+        E, K, N = 2, 128, 320
+        weight_plan = _FakeWeightPlan(
+            quant_modes="w4a8_mx",
+            source_format="fp4_e8m0_k32",
+            activation="silu",
+            params_dtype=torch.bfloat16,
+            num_experts=E,
+            hidden_size=K,
+            intermediate_size=N,
+            w13_layout="w13",
+        )
+        quant_info = self.b12x_runner.B12xMxfp4MoeQuantInfo(
+            prepared_experts=SimpleNamespace(plan=weight_plan, n64_repack=True),
+            weight_plan=weight_plan,
+            swiglu_limit=None,
+            params_dtype=torch.bfloat16,
+        )
+        runner_cfg = SimpleNamespace()
+        fake_api = _make_fake_b12x_api(
+            implementation="micro",
+            bytes_per_token=1024,
+            with_compact_launches=True,
+            add_one_on_run=True,
+        )
+        buf_key = "b12x_moe_scratch:cpu"
+
+        def _run_batch(m: int):
+            x = torch.randn(m, K, dtype=torch.bfloat16)
+            topk = SimpleNamespace(
+                topk_weights=torch.full((m, 2), 0.5, dtype=torch.float32),
+                topk_ids=torch.zeros((m, 2), dtype=torch.int32),
+            )
+            return fused_fn(
+                std_mod.StandardDispatchOutput(x, topk), quant_info, runner_cfg
+            )
+
+        with mock.patch.dict(sys.modules, {"b12x.moe.fused_moe.api": fake_api}):
+            # (a) Cold stream capture does not leak graph scratch into buffers
+            with mock.patch.object(
+                self.b12x_runner, "_is_stream_capturing", return_value=True
+            ):
+                with torch.inference_mode():
+                    _run_batch(8)
+            self.assertNotIn(buf_key, self.env.resources.buffers)
+            cold_capture_scratch = fake_api.bind_log[-1]["scratch"]
+            self.assertEqual(cold_capture_scratch.numel(), 8 * 1024)
+            self.assertFalse(cold_capture_scratch.is_inference())
+
+            # (b) Eager warmup (m=8) populates shared buffer
+            with mock.patch.object(
+                self.b12x_runner, "_is_stream_capturing", return_value=False
+            ):
+                _run_batch(8)
+            self.assertIn(buf_key, self.env.resources.buffers)
+            warmup_buf = self.env.resources.buffers[buf_key]
+            self.assertEqual(warmup_buf.numel(), 8 * 1024)
+            self.assertEqual(
+                fake_api.bind_log[-1]["scratch"].data_ptr(), warmup_buf.data_ptr()
+            )
+
+            # (c) Stream capture (m=8) allocates isolated scratch, leaving warmup_buf untouched
+            with mock.patch.object(
+                self.b12x_runner, "_is_stream_capturing", return_value=True
+            ):
+                with torch.inference_mode():
+                    _run_batch(8)
+            captured_scratch = fake_api.bind_log[-1]["scratch"]
+            self.assertEqual(captured_scratch.numel(), 8 * 1024)
+            self.assertFalse(captured_scratch.is_inference())
+            self.assertNotEqual(captured_scratch.data_ptr(), warmup_buf.data_ptr())
+            self.assertIs(self.env.resources.buffers[buf_key], warmup_buf)
+            captured_scratch.fill_(0x5A)
+
+            # (d) Eager prefill (m=256) grows buffers[buf_key] without aliasing/corrupting captured_scratch
+            with mock.patch.object(
+                self.b12x_runner, "_is_stream_capturing", return_value=False
+            ):
+                _run_batch(256)
+            prefill_buf = self.env.resources.buffers[buf_key]
+            self.assertEqual(prefill_buf.numel(), 256 * 1024)
+            self.assertNotEqual(prefill_buf.data_ptr(), warmup_buf.data_ptr())
+            self.assertNotEqual(prefill_buf.data_ptr(), captured_scratch.data_ptr())
+            self.assertEqual(
+                fake_api.bind_log[-1]["scratch"].data_ptr(), prefill_buf.data_ptr()
+            )
+            prefill_buf.fill_(0xAA)
+            self.assertTrue(torch.all(captured_scratch == 0x5A))
+
 
 if __name__ == "__main__":
     unittest.main()

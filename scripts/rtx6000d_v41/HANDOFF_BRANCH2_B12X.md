@@ -20,7 +20,7 @@
    - Handles empty batches (`m == 0`), pre-allocates caller-owned zero-initialized `output = torch.zeros_like(x)` before `plan.bind(...)` (required by `w4a8_phase2` atomic `scatter_add_bf16x2` and CUDA graph capture).
    - Caches `TPMoEScratchPlan` by `(weight_plan, num_topk, device, swiglu_limit, bucket_tokens)` with `route_num_experts=0` and `input_scales_static=True`.
    - Prepares and caches `compact_launches` for SM120 N64-repacked `micro` decode (`m <= 8`, `n % 128 == 64`), attaching it to `binding` so decode never fails with missing native launchers.
-   - Splits dynamic prefill batches exceeding `plan.launch_plan.max_tokens_per_launch` into chunks, and shares one grow-only per-device `uint8` scratch buffer in `get_resources().buffers` (allocated under `torch.inference_mode(False)`).
+   - Splits dynamic prefill batches exceeding `plan.launch_plan.max_tokens_per_launch` into chunks, shares one grow-only per-device `uint8` scratch buffer in `get_resources().buffers` (allocated under `torch.inference_mode(False)`) for eager runs, and allocates graph-pool-scoped scratch during `torch.cuda.is_current_stream_capturing()` so captured decode graphs never suffer use-after-free when eager prefill grows the shared buffer.
 
 4. **Launch Script (`scripts/rtx6000d_v41/launch_v41_rtx6000d.sh`)**:
    - `STAGE=prod` (`MOE_RUNNER_BACKEND=humming`) is unchanged.

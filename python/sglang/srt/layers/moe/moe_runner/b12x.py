@@ -206,6 +206,13 @@ def _get_or_create_scratch_plan(
     return entry
 
 
+def _is_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return bool(torch.cuda.is_current_stream_capturing())
+
+
 def _get_shared_scratch(scratch_plan: Any, device: torch.device) -> torch.Tensor:
     layout = getattr(scratch_plan, "layout", None)
     if layout is not None and hasattr(layout, "total_nbytes"):
@@ -220,6 +227,15 @@ def _get_shared_scratch(scratch_plan: Any, device: torch.device) -> torch.Tensor
             1,
         )
 
+    if _is_stream_capturing(device):
+        # Allocate graph-scoped scratch from CudaGraphRunner's graph memory pool
+        # so captured decode graphs never bake in the address of eager's grow-only
+        # shared buffer (which reallocates on larger prefills and would otherwise
+        # cause use-after-free on graph replay), and graph-pool tensors never leak
+        # into get_resources().buffers.
+        with torch.inference_mode(False):
+            return torch.empty(needed_bytes, dtype=torch.uint8, device=device)
+
     buffers = get_resources().buffers
     buf_key = f"b12x_moe_scratch:{device}"
     buf = buffers.get(buf_key)
@@ -230,7 +246,7 @@ def _get_shared_scratch(scratch_plan: Any, device: torch.device) -> torch.Tensor
         or buf.numel() < needed_bytes
     ):
         # Allocate outside inference_mode so scratch remains writable during
-        # eager and CUDA-graph execution.
+        # eager execution.
         with torch.inference_mode(False):
             buf = torch.empty(needed_bytes, dtype=torch.uint8, device=device)
         buffers[buf_key] = buf
