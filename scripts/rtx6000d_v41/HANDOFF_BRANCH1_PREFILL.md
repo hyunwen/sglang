@@ -19,7 +19,7 @@ bash scripts/rtx6000d_v41/launch_v41_rtx6000d.sh
 # To verify SM120 Sparse Prefill (A/B Test vs FlashInfer):
 SGLANG_OPT_SM120_SPARSE_PREFILL=1 ... (as above)
 ```
-Ensure bounds replay works perfectly: `--enable-decoder-swa-bounded-replay` via `DSpark`.
+Ensure bounds replay works perfectly: `--enable-decoder-swa-bounded-replay` via `DSpark` (and optionally `--enable-encoder-swa-bounded-replay` which accesses the logical 256-token pages via `compressor_v2.py`).
 
 ## Tests
 Windows CPU testing via `unittest` runs correctly checking mathematical parity and AST inspection (as we lack GPU context here).

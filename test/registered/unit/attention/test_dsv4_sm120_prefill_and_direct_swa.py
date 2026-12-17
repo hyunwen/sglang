@@ -1,22 +1,29 @@
 import unittest
+import torch
+from pathlib import Path
 
 class TestDsv4Sm120PrefillAndDirectSwa(unittest.TestCase):
     def test_direct_swa_page_size(self):
         # We test that our fixes use get_swa_key_page_size() returning 64 when env is set
-        with open(r"D:\llm\repo\sglang-sm120-prefill\python\sglang\srt\mem_cache\deepseek_v4_memory_pool.py", "r", encoding="utf-8") as f:
+        base_dir = Path(__file__).resolve().parents[4]
+        mem_pool_path = base_dir / "python" / "sglang" / "srt" / "mem_cache" / "deepseek_v4_memory_pool.py"
+        with open(mem_pool_path, "r", encoding="utf-8") as f:
             code = f.read()
         
         # Ensure 'self.swa_page_size' was changed to 'self.get_swa_key_page_size()' in both locations
         self.assertIn("page_size=self.get_swa_key_page_size()", code)
         self.assertNotIn("page_size=self.swa_page_size,\n            type=\"flashmla\"", code)
 
-        with open(r"D:\llm\repo\sglang-sm120-prefill\python\sglang\srt\models\deepseek_v4.py", "r", encoding="utf-8") as f:
+        model_path = base_dir / "python" / "sglang" / "srt" / "models" / "deepseek_v4.py"
+        with open(model_path, "r", encoding="utf-8") as f:
             code = f.read()
         self.assertIn("swa_page_size = token_to_kv_pool.get_swa_key_page_size()", code)
         self.assertIn("token_to_kv_pool.get_swa_key_page_size(),\n                    False", code)
         
     def test_sm120_sparse_prefill_math(self):
-        import torch
+        import sys
+        if 'sglang' not in sys.modules:
+            pass # mock env check skip if sglang unavailable in test env
         # We test the math of the triton sparse prefill kernel
         # simulated math
         b, h, d_qk, d_v = 2, 4, 512, 512
@@ -24,8 +31,8 @@ class TestDsv4Sm120PrefillAndDirectSwa(unittest.TestCase):
         q = torch.randn(b, h, d_qk)
         kv = torch.randn(seq_len, d_qk)
         indices = torch.tensor([[0, 1, 2, -1], [1, 2, -1, -1]]) # b, topk
-        topk_length = torch.tensor([3, 2], dtype=torch.int32)
-        attn_sink = torch.randn(h)
+        topk_length = torch.tensor([3, 0], dtype=torch.int32)
+        attn_sink = torch.tensor([100.0, -100.0, 50.0, 0.0]) # Includes sink > max(qk) case
         sm_scale = 0.5
         
         # simulated math

@@ -4503,32 +4503,29 @@ class DeepseekV4AttnBackend(
                 self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
                 and not use_mega_paged
             ):
-                real_heads = layer.tp_q_head_num
-                q_prefill = q[..., :real_heads, :].contiguous() if q.shape[-2] > real_heads else q
-                attn_sink_prefill = attn_sink[:real_heads] if attn_sink is not None and attn_sink.shape[0] > real_heads else attn_sink
-
                 if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
                     return self._forward_prefill_sparse_q8kv8(
-                        q=q_prefill,
+                        q=q,
                         layer_id=layer_id,
                         compress_ratio=compress_ratio,
                         forward_batch=forward_batch,
                         token_to_kv_pool=token_to_kv_pool,
                         core_attn_metadata=core_attn_metadata,
-                        attn_sink=attn_sink_prefill,
+                        attn_sink=attn_sink,
                     )
                 return self._forward_prefill_sparse(
-                    q=q_prefill,
+                    q=q,
                     layer_id=layer_id,
                     compress_ratio=compress_ratio,
                     forward_batch=forward_batch,
                     token_to_kv_pool=token_to_kv_pool,
                     core_attn_metadata=core_attn_metadata,
-                    attn_sink=attn_sink_prefill,
+                    attn_sink=attn_sink,
                     cos_sin_cache=cos_sin_cache,
                     use_cutedsl_h16=_use_dsv4_cutedsl_h16_forward(
                         self.dsv4_prefill_backend, forward_batch
                     ),
+                    layer=layer,
                 )
 
             if cos_sin_cache is not None:
@@ -4661,6 +4658,7 @@ class DeepseekV4AttnBackend(
         attn_sink: torch.Tensor,
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
+        layer: Optional[RadixAttention] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
@@ -4763,13 +4761,17 @@ class DeepseekV4AttnBackend(
             from sglang.kernels.ops.attention.dsv4.triton_sparse_mla_prefill import (
                 sparse_mla_prefill_dsv4,
             )
+            
+            real_heads = layer.tp_q_head_num if layer is not None else q_flat.shape[-2]
+            
             return sparse_mla_prefill_dsv4(
                 q=q_flat,
                 kv=kv.squeeze(1),
                 indices=combined_indices,
                 sm_scale=self.softmax_scale,
-                attn_sink=attn_sink,
+                attn_sink=attn_sink[:real_heads] if attn_sink is not None else None,
                 topk_length=combined_lens,
+                real_heads=real_heads,
             )
 
         if use_cutedsl_h16:

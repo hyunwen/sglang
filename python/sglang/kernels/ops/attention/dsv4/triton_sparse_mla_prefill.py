@@ -23,35 +23,42 @@ def _sparse_mla_prefill_dsv4_kernel(
     o_ptr,
     sm_scale,
     topk,
+    stride_qt,
+    stride_qh,
+    stride_ot,
+    stride_oh,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
     D_QK: tl.constexpr,
     D_V: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    IDX64: tl.constexpr,
+    HAS_SINK: tl.constexpr,
 ):
     t = tl.program_id(0)
     t64 = t.to(tl.int64)
 
     h = tl.arange(0, BLOCK_H)
     hmask = h < H
-    
     D_SPLIT: tl.constexpr = 256
     d1 = tl.arange(0, D_SPLIT)
     d2 = tl.arange(0, D_SPLIT) + D_SPLIT
 
-    qb = q_ptr + t64 * H * D_QK
-    q_main = tl.load(qb + h[:, None] * D_QK + d1[None, :], mask=hmask[:, None], other=0.0)
-    q_tail = tl.load(qb + h[:, None] * D_QK + d2[None, :], mask=hmask[:, None], other=0.0)
+    qb = q_ptr + t64 * stride_qt
+    q_main = tl.load(qb + h[:, None] * stride_qh + d1[None, :], mask=hmask[:, None], other=0.0)
+    q_tail = tl.load(qb + h[:, None] * stride_qh + d2[None, :], mask=hmask[:, None], other=0.0)
 
     # Load attn_sink: [H]
-    if sink_ptr:
+    if HAS_SINK:
         sink = tl.load(sink_ptr + h, mask=hmask, other=0.0)
     else:
         sink = tl.zeros([BLOCK_H], tl.float32)
 
-    m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
-    l_i = tl.zeros([BLOCK_H], tl.float32)
+    if HAS_SINK:
+        m_i = sink
+        l_i = tl.full([BLOCK_H], 1.0, tl.float32)
+    else:
+        m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
+        l_i = tl.zeros([BLOCK_H], tl.float32)
     
     acc_1 = tl.zeros([BLOCK_H, D_SPLIT], tl.float32)
     acc_2 = tl.zeros([BLOCK_H, D_SPLIT], tl.float32)
@@ -86,16 +93,13 @@ def _sparse_mla_prefill_dsv4_kernel(
         acc_2 = acc_2 * alpha[:, None] + tl.dot(p_cast, kv_tail)
         m_i = m_new
 
-    # Incorporate attn_sink: denom = l_i + exp(sink - m_i)
-    sink_val = tl.exp(sink - m_i)
-    sink_val = tl.where(m_i == -float("inf"), 0.0, sink_val)
-    l_safe = l_i + sink_val
-    l_safe = tl.where(l_safe == 0.0, 1.0, l_safe)
+    # Incorporate attn_sink: handled by max tracking and initialization
+    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
 
     acc_1 = acc_1 * (1.0 / l_safe[:, None])
     acc_2 = acc_2 * (1.0 / l_safe[:, None])
     
-    ob = o_ptr + t64 * H * D_V + h[:, None] * D_V
+    ob = o_ptr + t64 * stride_ot + h[:, None] * stride_oh
     tl.store(ob + d1[None, :], acc_1.to(o_ptr.dtype.element_ty), mask=hmask[:, None])
     tl.store(ob + d2[None, :], acc_2.to(o_ptr.dtype.element_ty), mask=hmask[:, None])
 
@@ -135,6 +139,7 @@ def sparse_mla_prefill_dsv4(
     topk_length,
     out=None,
     int64_indexing=None,
+    real_heads=None,
 ):
     if kv.dim() == 3:
         assert kv.shape[1] == 1
@@ -143,17 +148,19 @@ def sparse_mla_prefill_dsv4(
         assert indices.shape[1] == 1
         indices = indices.squeeze(1)
         
-    T, h, d_qk = q.shape
+    T, orig_h, d_qk = q.shape
     d_v = d_qk
     assert d_qk == 512, "Kernel expects D_QK=512 for DSV4.1"
     
+    h = orig_h if real_heads is None else real_heads
+    
     topk = indices.shape[-1]
-    q, kv, indices = q.contiguous(), kv.contiguous(), indices.contiguous()
+    kv, indices = kv.contiguous(), indices.contiguous()
     if kv.dtype != torch.bfloat16:
         raise TypeError("sparse_mla_prefill_dsv4 needs a bf16 KV cache")
         
     if out is None:
-        out = torch.empty(T, h, d_v, dtype=torch.bfloat16, device=q.device)
+        out = torch.zeros(T, orig_h, d_v, dtype=torch.bfloat16, device=q.device)
 
     if int64_indexing is None:
         idx64 = kv.shape[0] > (2**31 - 1 - (d_qk - 1)) // d_qk
@@ -175,6 +182,10 @@ def sparse_mla_prefill_dsv4(
                 out,
                 sm_scale,
                 topk,
+                q.stride(0),
+                q.stride(1),
+                out.stride(0),
+                out.stride(1),
                 H=h,
                 BLOCK_H=block_h,
                 D_QK=d_qk,
@@ -183,6 +194,7 @@ def sparse_mla_prefill_dsv4(
                 num_warps=warps,
                 num_stages=ns_try,
                 IDX64=idx64,
+                HAS_SINK=(attn_sink is not None),
             )
         except triton.runtime.errors.OutOfResources:
             continue
